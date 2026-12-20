@@ -1,10 +1,10 @@
 // ============================================================
 // One-time bootstrap: build /teamNameMap from existing
 // /predictions data. Adds The Odds API aliases by fetching
-// their team lists. Safe to run repeatedly.
+// their team lists. CommonJS format to match package.json.
 // ============================================================
 
-import admin from "firebase-admin";
+const admin = require("firebase-admin");
 
 const ODDS_API_KEY = process.env.ODDS_API_KEY;
 const ODDS_BASE = "https://api.the-odds-api.com/v4";
@@ -18,15 +18,15 @@ if (!ODDS_API_KEY) {
   process.exit(1);
 }
 
-// Initialize Firebase Admin
 if (!admin.apps.length) {
   const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
   admin.initializeApp({
     credential: admin.credential.cert(serviceAccount),
   });
 }
+
 const db = admin.firestore();
-const { FieldValue } = admin.firestore;
+const FieldValue = admin.firestore.FieldValue;
 
 const LEAGUES = [
   { footballDataId: "2021", sportKey: "soccer_epl",                name: "Premier League" },
@@ -163,7 +163,7 @@ async function main() {
       if (bestOddsMatch) {
         console.log(`  ✅ ${fdName} → "${bestOddsMatch}" (score ${bestScore.toFixed(2)})`);
       } else {
-        console.log(`  ⚠️ ${fdName} — no odds match (will need manual alias)`);
+        console.log(`  ⚠️ ${fdName} — no odds match`);
       }
     }
   }
