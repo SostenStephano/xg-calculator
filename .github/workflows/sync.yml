@@ -2,8 +2,23 @@ name: Sync Football Data
 
 on:
   schedule:
+    # Main sync (fixtures, results, predictions) at 02:00 UTC
     - cron: '0 2 * * *'
+    # Odds sync 1 — 11:00 UTC (early European kickoffs)
+    - cron: '0 11 * * *'
+    # Odds sync 2 — 15:00 UTC (afternoon EPL/La Liga)
+    - cron: '0 15 * * *'
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "What to sync"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - fixtures
+          - odds
 
 jobs:
   sync:
@@ -24,8 +39,20 @@ jobs:
           cd scripts
           npm install --no-audit --no-fund
 
-      - name: Run sync
+      - name: Run fixture sync
+        if: |
+          (github.event_name == 'workflow_dispatch' && github.event.inputs.mode != 'odds') ||
+          (github.event_name == 'schedule' && github.event.schedule == '0 2 * * *')
         env:
           FOOTBALL_DATA_TOKEN: ${{ secrets.FOOTBALL_DATA_TOKEN }}
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
         run: node scripts/sync.js
+
+      - name: Run odds sync
+        if: |
+          (github.event_name == 'workflow_dispatch' && github.event.inputs.mode != 'fixtures') ||
+          (github.event_name == 'schedule' && github.event.schedule != '0 2 * * *')
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
+        run: node scripts/sync-odds.js

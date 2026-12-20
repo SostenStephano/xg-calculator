@@ -52,6 +52,34 @@ service cloud.firestore {
     }
 
     // ============================================================
+    // ODDS INTEGRATION (The Odds API)
+    // Written by sync-odds.js via Admin SDK.
+    // Public read so the frontend can display market comparison.
+    // ============================================================
+    match /closingOdds/{docId} {
+      allow read: if true;
+      allow write: if false;
+    }
+    match /oddsSyncLog/{docId} {
+      allow read: if true;
+      allow write: if false;
+    }
+    match /oddsMeta/{docId} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    // ============================================================
+    // TEAM NAME MAPPING
+    // Written by bootstrap-team-names.js via Admin SDK.
+    // Public read so the frontend / scripts can resolve aliases.
+    // ============================================================
+    match /teamNameMap/{docId} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    // ============================================================
     // CUSTOM LEAGUES: full read/write from client
     // ============================================================
     match /customLeagues/{docId} {

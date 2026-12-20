@@ -1,7 +1,8 @@
-import { subscribePredictions } from "./data-store.js";
+import { subscribePredictions, subscribeClosingOdds } from "./data-store.js";
 import {
   computeStats, buildTips, stars, confidenceClass,
-  fmtDate, fmtTime, renderScoreMatrixTable
+  fmtDate, fmtTime, renderScoreMatrixTable,
+  compareToMarket, findValueBet
 } from "./lib.js";
 
 // ═══════════ ROUTER ═══════════
@@ -34,6 +35,7 @@ let allPredictions = [];
 let fixturesLeagueFilter = "";
 let fixturesSortMode = "kickoff";
 let expandedIds = new Set();
+let closingOddsByFixture = {};
 
 subscribePredictions(predictions => {
   allPredictions = predictions;
@@ -47,6 +49,11 @@ subscribePredictions(predictions => {
     [...leagues].sort().forEach(l => sel.innerHTML += `<option value="${l}">${l}</option>`);
     sel.value = current;
   }
+  renderFixtures();
+});
+
+subscribeClosingOdds(odds => {
+  closingOddsByFixture = odds;
   renderFixtures();
 });
 
@@ -159,6 +166,65 @@ function renderFixtureCard(p) {
   return card;
 }
 
+function renderMarketSection(p, stats, odds) {
+  if (!odds) return "";
+  const modelProbs = { pH: stats.pH, pD: stats.pD, pA: stats.pA };
+  const diffs = compareToMarket(modelProbs, odds.impliedProbs);
+  const valueBet = findValueBet(modelProbs, odds.impliedProbs, 10);
+
+  const fmtPct = (x) => (x * 100).toFixed(1) + "%";
+  const fmtDiff = (x) => (x >= 0 ? "+" : "") + x.toFixed(1) + "pp";
+  const diffCls = (x) => Math.abs(x) >= 10 ? "diff-large" : Math.abs(x) >= 5 ? "diff-med" : "";
+
+  return `
+    <div class="market-section" style="margin-top:20px;">
+      <h3 class="section-title">
+        💰 Market Comparison
+        <span class="tip-hint">(${escapeHtml(odds.bookmaker)}, margin removed)</span>
+      </h3>
+      <div class="market-grid">
+        <div class="market-col">
+          <div class="market-label">Home</div>
+          <div class="market-row">
+            <span class="m-name">${escapeHtml(p.homeTeam)}</span>
+            <span class="m-model">${fmtPct(modelProbs.pH)}</span>
+            <span class="m-market">${fmtPct(odds.impliedProbs.home)}</span>
+            <span class="m-diff ${diffCls(diffs.home)}">${fmtDiff(diffs.home)}</span>
+          </div>
+        </div>
+        <div class="market-col">
+          <div class="market-label">Draw</div>
+          <div class="market-row">
+            <span class="m-name">Draw</span>
+            <span class="m-model">${fmtPct(modelProbs.pD)}</span>
+            <span class="m-market">${fmtPct(odds.impliedProbs.draw)}</span>
+            <span class="m-diff ${diffCls(diffs.draw)}">${fmtDiff(diffs.draw)}</span>
+          </div>
+        </div>
+        <div class="market-col">
+          <div class="market-label">Away</div>
+          <div class="market-row">
+            <span class="m-name">${escapeHtml(p.awayTeam)}</span>
+            <span class="m-model">${fmtPct(modelProbs.pA)}</span>
+            <span class="m-market">${fmtPct(odds.impliedProbs.away)}</span>
+            <span class="m-diff ${diffCls(diffs.away)}">${fmtDiff(diffs.away)}</span>
+          </div>
+        </div>
+      </div>
+      ${valueBet ? `
+        <div class="value-bet-banner">
+          ⚡ <b>Possible value:</b> ${valueBet.side === "home" ? escapeHtml(p.homeTeam) : valueBet.side === "away" ? escapeHtml(p.awayTeam) : "Draw"}
+          — model ${valueBet.edge.toFixed(1)}pp higher than market
+        </div>` : ""}
+      <div class="market-legend">
+        <span><b>Model</b> = your prediction</span>
+        <span><b>Market</b> = bookmaker implied</span>
+        <span><b>Diff</b> = model − market</span>
+      </div>
+    </div>
+  `;
+}
+
 function renderFixtureDetails(p, conf) {
   const stats = computeStats(p.xgHome, p.xgAway);
   const tips = buildTips(stats);
@@ -194,6 +260,9 @@ function renderFixtureDetails(p, conf) {
 
   const confLabel = conf.level === "high" ? "High confidence" : conf.level === "medium" ? "Medium confidence" : "Low confidence";
 
+  const odds = closingOddsByFixture[p.id];
+  const marketHtml = renderMarketSection(p, stats, odds);
+
   return `
     <div class="conf-banner ${conf.level}">
       <span class="conf-dot"></span>
@@ -224,6 +293,8 @@ function renderFixtureDetails(p, conf) {
       <h3 class="section-title">💡 Betting Tips <span class="tip-hint">(never contradict the top 5 scorelines)</span></h3>
       <div class="tips-grid">${tipsHtml}</div>
     </div>
+
+    ${marketHtml}
   `;
 }
 

@@ -68,7 +68,6 @@ export function computeStats(xh, xa, mg = 8, rho = -0.13) {
   };
 }
 
-// ---- Tips definitions ----
 export const ALL_TIPS = [
   { id: "1X",     label: "1X (Home or Draw)",   icon: "🛡️", prob: s => s.pH + s.pD },
   { id: "X2",     label: "X2 (Draw or Away)",   icon: "🛡️", prob: s => s.pD + s.pA },
@@ -107,7 +106,6 @@ function tipFitsScoreline(id, k, h) {
   return true;
 }
 
-// Returns tips compatible with EVERY top-5 scoreline (never contradicts them)
 export function buildTips(stats) {
   const top5 = stats.top5;
   const compatible = ALL_TIPS.filter(t =>
@@ -168,8 +166,6 @@ export function renderScoreMatrixTable(matrix, maxGoals, highlight = true) {
 // ============================================================
 export function fitModel(matches) {
   if (!matches || matches.length < 10) return null;
-
-  // matches: [{ home, away, homeGoals, awayGoals, date }]
   const valid = matches.filter(m => m.homeGoals != null && m.awayGoals != null);
   if (valid.length < 10) return null;
 
@@ -219,7 +215,7 @@ export function predictFromModel(model, home, away) {
 }
 
 // ============================================================
-// CSV PARSING (generic — auto-detects columns)
+// CSV PARSING
 // ============================================================
 export function parseLeagueCsv(text) {
   const lines = text.trim().split(/\r?\n/).filter(l => l.trim());
@@ -238,7 +234,6 @@ export function parseLeagueCsv(text) {
     return out.map(s => s.trim());
   };
 
-  // Normalize headers: lowercase, remove spaces/special chars
   const header = splitLine(lines[0]).map(h =>
     h.toLowerCase().replace(/[^a-z0-9]/g, "")
   );
@@ -283,7 +278,6 @@ export function parseLeagueCsv(text) {
     } else if (idx.result >= 0) {
       const raw = (parts[idx.result] || "").trim();
       if (raw) {
-        // Handles "1 - 0", "1-0", "1 : 0", "3 : 2"
         const m = raw.match(/(\d+)\s*[-:–]\s*(\d+)/);
         if (m) {
           homeGoals = parseInt(m[1], 10);
@@ -311,13 +305,9 @@ export function parseLeagueCsv(text) {
   return { matches, skipped, header };
 }
 
-// Convert "11/08/2023 21:00" -> "2023-08-11T21:00:00"
 function normalizeDate(raw) {
   if (!raw) return "";
-  // Already ISO
   if (/^\d{4}-\d{2}-\d{2}/.test(raw)) return raw;
-
-  // DD/MM/YYYY HH:MM or DD/MM/YYYY
   const m = raw.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})(?:\s+(\d{1,2}):(\d{2}))?/);
   if (m) {
     const [, dd, mm, yyyy, hh = "00", min = "00"] = m;
@@ -326,20 +316,10 @@ function normalizeDate(raw) {
     const h = String(hh).padStart(2, "0");
     return `${yyyy}-${mo}-${d}T${h}:${min}:00`;
   }
-
-  // Fallback: return as-is
   return raw;
 }
 
-
-// ============================================================
-// TEAM NAME NORMALIZATION
-// Maps known aliases (e.g. "FC Cincinnati") to canonical short
-// names ("Cincinnati") so seasons with different naming don't
-// get treated as separate teams.
-// ============================================================
 const TEAM_ALIASES = {
-  // MLS long names → short
   "st. louis city sc": "st. louis",
   "st louis city sc": "st. louis",
   "charlotte fc": "charlotte",
@@ -386,7 +366,6 @@ const TEAM_ALIASES = {
   "seattle sounders fc": "seattle",
   "seattle sounders": "seattle",
   "colorado rapids": "colorado",
-  // Common aliases across other leagues
   "manchester city fc": "manchester city",
   "manchester united fc": "manchester united",
   "arsenal fc": "arsenal",
@@ -406,17 +385,15 @@ export function normalizeTeamName(name) {
 }
 
 // ============================================================
-// TUNABLE MODEL FIT — accepts rho, xi, shrink as parameters
+// TUNABLE MODEL FIT
 // ============================================================
 export function fitTunableModel(matches, { rho = -0.13, xi = 0.003, shrink = 8 } = {}) {
   if (matches.length < 15) return null;
   const sorted = [...matches].sort((a, b) => new Date(a.date || a.utcDate) - new Date(b.date || b.utcDate));
   const n = sorted.length;
 
-  // Time weights
   const weights = sorted.map((_, i) => Math.exp(-xi * (n - 1 - i)));
 
-  // Weighted means
   let wSum = 0, wHome = 0, wAway = 0;
   for (let i = 0; i < n; i++) {
     wSum += weights[i];
@@ -430,7 +407,6 @@ export function fitTunableModel(matches, { rho = -0.13, xi = 0.003, shrink = 8 }
   const mu = sl(avgA);
   const muHome = sl(avgH) - sl(avgA);
 
-  // Team stats
   const ts = {};
   for (let i = 0; i < n; i++) {
     const m = sorted[i], w = weights[i];
@@ -444,7 +420,6 @@ export function fitTunableModel(matches, { rho = -0.13, xi = 0.003, shrink = 8 }
     ts[m.away].w += w;
   }
 
-  // Shrinkage
   const teams = {};
   for (const nm in ts) {
     const s = ts[nm];
@@ -458,7 +433,6 @@ export function fitTunableModel(matches, { rho = -0.13, xi = 0.003, shrink = 8 }
   return { mu, muHome, teams, matchesUsed: n, params: { rho, xi, shrink } };
 }
 
-// Compute a score matrix from a model + matchup, honoring rho
 export function predictStatsWithRho(model, home, away, rho = -0.13) {
   const h = model.teams[home], a = model.teams[away];
   if (!h || !a) return null;
@@ -467,7 +441,6 @@ export function predictStatsWithRho(model, home, away, rho = -0.13) {
   return computeStatsWithRho(xgHome, xgAway, rho);
 }
 
-// computeStats with configurable rho (the existing one hardcodes -0.13)
 export function computeStatsWithRho(xh, xa, rho = -0.13) {
   const mg = 8;
   const matrix = buildScoreMatrixRho(xh, xa, mg, rho);
@@ -505,4 +478,46 @@ function buildScoreMatrixRho(xh, xa, mg, rho) {
   for (let k = 0; k <= mg; k++) for (let h = 0; h <= mg; h++) t += m[k][h];
   if (t > 0) for (let k = 0; k <= mg; k++) for (let h = 0; h <= mg; h++) m[k][h] /= t;
   return m;
+}
+
+// ============================================================
+// Market comparison & ensemble helpers
+// ============================================================
+
+export function compareToMarket(modelProbs, marketProbs) {
+  if (!marketProbs) return null;
+  return {
+    home: (modelProbs.pH - marketProbs.home) * 100,
+    draw: (modelProbs.pD - marketProbs.draw) * 100,
+    away: (modelProbs.pA - marketProbs.away) * 100,
+  };
+}
+
+export function blendWithMarket(modelProbs, marketProbs, modelWeight = 0.3) {
+  if (!marketProbs) return modelProbs;
+  const mw = modelWeight;
+  const kw = 1 - mw;
+  return {
+    pH: mw * modelProbs.pH + kw * marketProbs.home,
+    pD: mw * modelProbs.pD + kw * marketProbs.draw,
+    pA: mw * modelProbs.pA + kw * marketProbs.away,
+  };
+}
+
+export function findValueBet(modelProbs, marketProbs, threshold = 10) {
+  if (!marketProbs) return null;
+  const diffs = compareToMarket(modelProbs, marketProbs);
+  let best = null;
+  for (const side of ["home", "draw", "away"]) {
+    if (diffs[side] >= threshold) {
+      if (!best || diffs[side] > best.edge) {
+        best = { side, edge: diffs[side] };
+      }
+    }
+  }
+  return best;
+}
+
+export function calibrateProb(p, factor = 0.85) {
+  return 0.5 + (p - 0.5) * factor;
 }

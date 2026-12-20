@@ -20,7 +20,7 @@ function startPredictionsListener() {
   const q = query(
     collection(db, "predictions"),
     orderBy("kickoff", "asc"),
-    limit(250)          // enough for ~12 leagues × 15 matches + custom
+    limit(250)
   );
 
   onSnapshot(q, snap => {
@@ -59,7 +59,7 @@ function startResultsListener() {
   const q = query(
     collection(db, "results"),
     orderBy("kickoff", "desc"),
-    limit(100)          // last ~3 days of major leagues
+    limit(100)
   );
 
   onSnapshot(q, snap => {
@@ -83,4 +83,45 @@ export function subscribeResults(fn) {
 
 export function getResults() {
   return resultsCache;
+}
+
+// ---------- Closing Odds ----------
+let closingOddsCache = {};
+let closingOddsLoaded = false;
+let closingOddsStarted = false;
+const closingOddsSubs = new Set();
+
+function startClosingOddsListener() {
+  if (closingOddsStarted) return;
+  closingOddsStarted = true;
+
+  const q = query(
+    collection(db, "closingOdds"),
+    orderBy("kickoff", "asc"),
+    limit(200)
+  );
+
+  onSnapshot(q, snap => {
+    closingOddsCache = {};
+    snap.forEach(d => {
+      closingOddsCache[d.id] = d.data();
+    });
+    closingOddsLoaded = true;
+    closingOddsSubs.forEach(fn => {
+      try { fn(closingOddsCache); } catch (e) { console.error("odds sub error", e); }
+    });
+  }, err => {
+    console.error("ClosingOdds listener error:", err.message);
+  });
+}
+
+export function subscribeClosingOdds(fn) {
+  startClosingOddsListener();
+  closingOddsSubs.add(fn);
+  if (closingOddsLoaded) fn(closingOddsCache);
+  return () => closingOddsSubs.delete(fn);
+}
+
+export function getClosingOdds() {
+  return closingOddsCache;
 }
