@@ -1,14 +1,32 @@
 // ============================================================
 // One-time bootstrap: build /teamNameMap from existing
 // /predictions data. Adds The Odds API aliases by fetching
-// their team lists. Run once, then manually correct as needed.
+// their team lists. Safe to run repeatedly.
 // ============================================================
 
-import { db } from "./firebase-admin.js";
-import { FieldValue } from "firebase-admin/firestore";
+import admin from "firebase-admin";
 
 const ODDS_API_KEY = process.env.ODDS_API_KEY;
 const ODDS_BASE = "https://api.the-odds-api.com/v4";
+
+if (!process.env.FIREBASE_SERVICE_ACCOUNT) {
+  console.error("FIREBASE_SERVICE_ACCOUNT not set");
+  process.exit(1);
+}
+if (!ODDS_API_KEY) {
+  console.error("ODDS_API_KEY not set");
+  process.exit(1);
+}
+
+// Initialize Firebase Admin
+if (!admin.apps.length) {
+  const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
+  admin.initializeApp({
+    credential: admin.credential.cert(serviceAccount),
+  });
+}
+const db = admin.firestore();
+const { FieldValue } = admin.firestore;
 
 const LEAGUES = [
   { footballDataId: "2021", sportKey: "soccer_epl",                name: "Premier League" },
@@ -34,7 +52,6 @@ function slugify(name) {
     .replace(/^_+|_+$/g, "");
 }
 
-// Fetch unique team names from odds API for a league
 async function fetchOddsTeamNames(sportKey) {
   try {
     const url = `${ODDS_BASE}/sports/${sportKey}/events?apiKey=${ODDS_API_KEY}`;
@@ -57,15 +74,9 @@ async function fetchOddsTeamNames(sportKey) {
 }
 
 async function main() {
-  if (!ODDS_API_KEY) {
-    console.error("ODDS_API_KEY not set");
-    process.exit(1);
-  }
-
   console.log("Loading existing predictions...");
   const predSnap = await db.collection("predictions").limit(1000).get();
 
-  // Group football-data.org names by league
   const fdTeamsByLeague = {};
   predSnap.forEach(d => {
     const p = d.data();
@@ -94,26 +105,20 @@ async function main() {
     const oddsTeams = await fetchOddsTeamNames(league.sportKey);
     console.log(`  Odds API: ${oddsTeams.length} unique teams`);
 
-    // For each football-data.org team, find best matching odds team name
     for (const fdName of fdTeams) {
       const canonicalId = slugify(fdName);
       const fdNorm = normalize(fdName);
 
-      // Find matching odds team
       let bestOddsMatch = null;
       let bestScore = 0;
 
       for (const oddsName of oddsTeams) {
         const oddsNorm = normalize(oddsName);
-
-        // Exact match after normalization
         if (fdNorm === oddsNorm) {
           bestOddsMatch = oddsName;
           bestScore = 100;
           break;
         }
-
-        // Substring match
         if (fdNorm.includes(oddsNorm) || oddsNorm.includes(fdNorm)) {
           const score = Math.min(fdNorm.length, oddsNorm.length) / Math.max(fdNorm.length, oddsNorm.length);
           if (score > bestScore) {
@@ -121,8 +126,6 @@ async function main() {
             bestOddsMatch = oddsName;
           }
         }
-
-        // Levenshtein-like: shared prefix
         let prefixLen = 0;
         while (prefixLen < fdNorm.length && prefixLen < oddsNorm.length && fdNorm[prefixLen] === oddsNorm[prefixLen]) {
           prefixLen++;
@@ -149,7 +152,7 @@ async function main() {
       const docRef = db.collection("teamNameMap").doc(canonicalId);
       const existing = await docRef.get();
 
-      if (existing.exists()) {
+      if (existing.exists) {
         await docRef.set(mapDoc, { merge: true });
         updated++;
       } else {
@@ -166,12 +169,6 @@ async function main() {
   }
 
   console.log(`\n✅ Done: ${created} created, ${updated} updated`);
-  console.log(`\nNext: check /teamNameMap in Firestore. For any team with`);
-  console.log(`      aliases["the-odds-api"] === null, add the correct`);
-  console.log(`      The Odds API name manually. Common issues:`);
-  console.log(`        - "Manchester City FC" vs "Manchester City"`);
-  console.log(`        - "Nott'm Forest" vs "Nottingham Forest"`);
-  console.log(`        - "Spurs" vs "Tottenham Hotspur"`);
   process.exit(0);
 }
 
