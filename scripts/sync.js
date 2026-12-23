@@ -1,3 +1,13 @@
+// ============================================================
+// Daily Football Data Sync (CommonJS)
+// - Fetches fixtures/results from football-data.org
+// - Writes /predictions, /results, /syncMatches
+// - Walk-forward predicts EVERY finished match per league,
+//   grades all markets (1X2, DC, O/U 2.5, BTTS, Exact) and
+//   stores in /accuracy/{fixtureId}
+// - Heavy full backtest only Sundays or RUN_BACKTEST=1
+// ============================================================
+
 const admin = require("firebase-admin");
 const axios = require("axios");
 const crypto = require("crypto");
@@ -26,10 +36,9 @@ const MAX_GOALS = 9;
 const MODEL_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const API_DELAY_MS = 6500;
 const BATCH_SIZE = 400;
-
-// Walk-forward backtest config
-const MIN_TRAIN_MATCHES = 20;
+const MIN_TRAIN_MATCHES = 15; // allow walk-forward from early season
 const PREV_SEASON_WEIGHT = 0.3;
+const DRAW_THRESHOLD = 0.15;
 
 if (!FD_TOKEN) { console.error("Missing FOOTBALL_DATA_TOKEN"); process.exit(1); }
 if (!SA_JSON) { console.error("Missing FIREBASE_SERVICE_ACCOUNT"); process.exit(1); }
@@ -47,16 +56,11 @@ const Timestamp = admin.firestore.Timestamp;
 async function fd(path, params = {}) {
   const qs = new URLSearchParams(params).toString();
   const url = `${FD_BASE}${path}${qs ? "?" + qs : ""}`;
-  try {
-    const res = await axios.get(url, {
-      headers: { "X-Auth-Token": FD_TOKEN },
-      timeout: 20000
-    });
-    return res.data;
-  } catch (err) {
-    if (err.response) throw new Error(`FD ${err.response.status}: ${err.response.statusText}`);
-    throw err;
-  }
+  const res = await axios.get(url, {
+    headers: { "X-Auth-Token": FD_TOKEN },
+    timeout: 20000
+  });
+  return res.data;
 }
 
 function currentSeasonStart() {
@@ -96,15 +100,30 @@ function dixonColesTau(k, h, xh, xa, rho) {
 }
 function buildScoreMatrix(xh, xa, mg, dc, rho) {
   const m = [];
-  for (let k = 0; k <= mg; k++) { m[k] = []; for (let h = 0; h <= mg; h++) { let p = poissonPmf(k, xh) * poissonPmf(h, xa); if (dc) p *= dixonColesTau(k, h, xh, xa, rho); m[k][h] = Math.max(p, 0); } }
-  let t = 0; for (let k = 0; k <= mg; k++) for (let h = 0; h <= mg; h++) t += m[k][h];
+  for (let k = 0; k <= mg; k++) {
+    m[k] = [];
+    for (let h = 0; h <= mg; h++) {
+      let p = poissonPmf(k, xh) * poissonPmf(h, xa);
+      if (dc) p *= dixonColesTau(k, h, xh, xa, rho);
+      m[k][h] = Math.max(p, 0);
+    }
+  }
+  let t = 0;
+  for (let k = 0; k <= mg; k++) for (let h = 0; h <= mg; h++) t += m[k][h];
   if (t > 0) for (let k = 0; k <= mg; k++) for (let h = 0; h <= mg; h++) m[k][h] /= t;
   return m;
 }
 function outcomesFromMatrix(m, mg) {
-  let pH = 0, pD = 0, pA = 0;
-  for (let k = 0; k <= mg; k++) for (let h = 0; h <= mg; h++) { const p = m[k][h]; if (k > h) pH += p; else if (k === h) pD += p; else pA += p; }
-  return { pHome: pH, pDraw: pD, pAway: pA };
+  let pH = 0, pD = 0, pA = 0, pBTTS = 0, pO25 = 0;
+  for (let k = 0; k <= mg; k++) {
+    for (let h = 0; h <= mg; h++) {
+      const p = m[k][h];
+      if (k > h) pH += p; else if (k === h) pD += p; else pA += p;
+      if (k > 0 && h > 0) pBTTS += p;
+      if (k + h > 2.5) pO25 += p;
+    }
+  }
+  return { pH, pD, pA, pBTTS, pO25 };
 }
 function topScorelines(m, mg, n) {
   const all = [];
@@ -113,7 +132,6 @@ function topScorelines(m, mg, n) {
   return all.slice(0, n);
 }
 
-// Take only the next matchday: greedily pick matches so each team appears once.
 function getNextMatchday(scheduled) {
   const sorted = [...scheduled].sort((a, b) => new Date(a.utcDate) - new Date(b.utcDate));
   const seenTeams = new Set();
@@ -128,16 +146,22 @@ function getNextMatchday(scheduled) {
 }
 
 function fitFromMatches(matches, opts = {}) {
-  if (matches.length < 15) return null;
+  if (matches.length < 10) return null;
   const sorted = [...matches].sort((a, b) => new Date(a.utcDate) - new Date(b.utcDate));
   const n = sorted.length;
-  const weights = sorted.map((m, i) => {
+  const weights = sorted.map((m) => {
     let w = 1;
     if (opts.weightBySeasonFn) w *= opts.weightBySeasonFn(m);
     return w;
   });
   let wSum = 0, wHome = 0, wAway = 0;
-  for (let i = 0; i < n; i++) { wSum += weights[i]; wHome += weights[i] * sorted[i].homeGoals; wAway += weights[i] * sorted[i].awayGoals; }
+  for (let i = 0; i < n; i++) {
+    if (sorted[i].homeGoals == null || sorted[i].awayGoals == null) continue;
+    wSum += weights[i];
+    wHome += weights[i] * sorted[i].homeGoals;
+    wAway += weights[i] * sorted[i].awayGoals;
+  }
+  if (wSum <= 0) return null;
   const avgH = wHome / wSum, avgA = wAway / wSum;
   const sl = x => Math.log(Math.max(x, 1e-9));
   const mu = sl(avgA);
@@ -145,6 +169,7 @@ function fitFromMatches(matches, opts = {}) {
   const ts = {};
   for (let i = 0; i < n; i++) {
     const m = sorted[i], w = weights[i];
+    if (m.homeGoals == null || m.awayGoals == null) continue;
     if (!ts[m.home]) ts[m.home] = { fW: 0, aW: 0, w: 0 };
     if (!ts[m.away]) ts[m.away] = { fW: 0, aW: 0, w: 0 };
     ts[m.home].fW += w * m.homeGoals; ts[m.home].aW += w * m.awayGoals; ts[m.home].w += w;
@@ -153,17 +178,16 @@ function fitFromMatches(matches, opts = {}) {
   const teams = {};
   for (const nm in ts) {
     const s = ts[nm];
-    teams[nm] = { att: sl(s.fW / s.w) - mu, def: sl(s.aW / s.w) - mu, matches: Math.round(s.w) };
+    if (s.w <= 0) continue;
+    const shrink = 4;
+    const sh = s.w / (s.w + shrink);
+    teams[nm] = {
+      att: sh * (sl(s.fW / s.w) - mu),
+      def: sh * (sl(s.aW / s.w) - mu),
+      matches: Math.round(s.w)
+    };
   }
   return { mu, muHome, teams, matchesUsed: n };
-}
-
-function isValidXg(xh, xa) {
-  if (xh == null || xa == null) return false;
-  if (!Number.isFinite(xh) || !Number.isFinite(xa)) return false;
-  if (xh <= 0.05 || xa <= 0.05) return false;
-  if (xh > 4.5 || xa > 4.5) return false;
-  return true;
 }
 
 function predictOutcome(model, home, away) {
@@ -174,135 +198,64 @@ function predictOutcome(model, home, away) {
   const matrix = buildScoreMatrix(xgHome, xgAway, MAX_GOALS, true, RHO);
   const o = outcomesFromMatrix(matrix, MAX_GOALS);
   const top = topScorelines(matrix, MAX_GOALS, 1)[0];
-  return { xgHome, xgAway, pH: o.pHome, pD: o.pDraw, pA: o.pAway, topScoreline: `${top.k}-${top.h}`, topScorelineProb: top.p };
+  return {
+    xgHome, xgAway,
+    pH: o.pH, pD: o.pD, pA: o.pA,
+    pBTTS: o.pBTTS, pO25: o.pO25,
+    topScoreline: `${top.k}-${top.h}`,
+    topScorelineProb: top.p
+  };
 }
 
-const DRAW_THRESHOLD = 0.15;
 function decideOutcome(pred) {
   const top = Math.max(pred.pH, pred.pA);
   if (pred.pD + DRAW_THRESHOLD >= top) return "D";
   return pred.pH >= pred.pA ? "H" : "A";
 }
+
 function outcomeOf(h, a) { return h > a ? "H" : h < a ? "A" : "D"; }
 
-// ============================================================
-// WALK-FORWARD FULL BACKTEST
-// ============================================================
-function fullBacktest(currentSeasonFinished, prevSeasonFinished) {
-  const sorted = [...currentSeasonFinished].sort((a, b) => new Date(a.utcDate) - new Date(b.utcDate));
-  const n = sorted.length;
-  if (n < MIN_TRAIN_MATCHES + 5) return null;
+function gradeAllMarkets(pred, actualH, actualA) {
+  const ao = outcomeOf(actualH, actualA);
+  const po = decideOutcome(pred);
+  const outcomeCorrect = po === ao;
 
-  const prevIds = new Set(prevSeasonFinished.map(m => m.fixtureId));
-  const hasPrev = prevSeasonFinished.length > 0;
+  // Double chance predicted from probabilities
+  const dc1X = pred.pH + pred.pD, dcX2 = pred.pD + pred.pA, dc12 = pred.pH + pred.pA;
+  let dcPred = "1X";
+  if (dcX2 > dc1X && dcX2 >= dc12) dcPred = "X2";
+  else if (dc12 > dc1X && dc12 > dcX2) dcPred = "12";
+  const dcCorrect =
+    (dcPred === "1X" && (ao === "H" || ao === "D")) ||
+    (dcPred === "X2" && (ao === "A" || ao === "D")) ||
+    (dcPred === "12" && (ao === "H" || ao === "A"));
 
-  const stats = {
-    current: { total: 0, correct: 0, scoreCorrect: 0, byActual: { H: [0, 0], D: [0, 0], A: [0, 0] }, details: [] },
-    blended: { total: 0, correct: 0, scoreCorrect: 0, byActual: { H: [0, 0], D: [0, 0], A: [0, 0] }, details: [] }
-  };
+  // O/U 2.5
+  const ouPred = pred.pO25 >= 0.5 ? "O25" : "U25";
+  const ouCorrect = ouPred === "O25" ? (actualH + actualA) > 2.5 : (actualH + actualA) < 2.5;
 
-  for (let i = MIN_TRAIN_MATCHES; i < n; i++) {
-    const testMatch = sorted[i];
-    const trainCurrent = sorted.slice(0, i);
-    const actual = outcomeOf(testMatch.homeGoals, testMatch.awayGoals);
-    const actualScore = testMatch.homeGoals + "-" + testMatch.awayGoals;
-    const av = [actual === "H" ? 1 : 0, actual === "D" ? 1 : 0, actual === "A" ? 1 : 0];
+  // BTTS
+  const bttsPred = pred.pBTTS >= 0.5 ? "Y" : "N";
+  const bttsCorrect = bttsPred === "Y" ? (actualH > 0 && actualA > 0) : !(actualH > 0 && actualA > 0);
 
-    const modelCur = fitFromMatches(trainCurrent, {});
-    if (modelCur) {
-      const pred = predictOutcome(modelCur, testMatch.home, testMatch.away);
-      if (pred) {
-        const po = decideOutcome(pred);
-        const oc = po === actual;
-        const sc = pred.topScoreline === actualScore;
-        stats.current.total++;
-        stats.current.byActual[actual][0]++;
-        if (oc) { stats.current.correct++; stats.current.byActual[actual][1]++; }
-        if (sc) stats.current.scoreCorrect++;
-        const pv = [pred.pH, pred.pD, pred.pA];
-        let brier = 0;
-        for (let k = 0; k < 3; k++) brier += Math.pow(pv[k] - av[k], 2);
-        brier /= 3;
-        const pAct = Math.max(actual === "H" ? pred.pH : actual === "D" ? pred.pD : pred.pA, 1e-15);
-        stats.current.details.push({
-          home: testMatch.home, away: testMatch.away, date: testMatch.utcDate,
-          predictedScore: pred.topScoreline, actualScore: actualScore,
-          actualOutcome: actual, predictedOutcome: po,
-          outcomeCorrect: oc, scoreCorrect: sc,
-          brier: brier, logLoss: -Math.log(pAct),
-          xgHome: pred.xgHome, xgAway: pred.xgAway,
-          probHome: pred.pH, probDraw: pred.pD, probAway: pred.pA
-        });
-      }
-    }
+  // Exact scoreline
+  const actualScore = `${actualH}-${actualA}`;
+  const scorelineCorrect = pred.topScoreline === actualScore;
 
-    if (hasPrev) {
-      const blendedTrain = [...prevSeasonFinished, ...trainCurrent];
-      const modelBl = fitFromMatches(blendedTrain, {
-        weightBySeasonFn: (m) => prevIds.has(m.fixtureId) ? PREV_SEASON_WEIGHT : 1.0
-      });
-      if (modelBl) {
-        const pred = predictOutcome(modelBl, testMatch.home, testMatch.away);
-        if (pred) {
-          const po = decideOutcome(pred);
-          const oc = po === actual;
-          const sc = pred.topScoreline === actualScore;
-          stats.blended.total++;
-          stats.blended.byActual[actual][0]++;
-          if (oc) { stats.blended.correct++; stats.blended.byActual[actual][1]++; }
-          if (sc) stats.blended.scoreCorrect++;
-          const pv = [pred.pH, pred.pD, pred.pA];
-          let brier = 0;
-          for (let k = 0; k < 3; k++) brier += Math.pow(pv[k] - av[k], 2);
-          brier /= 3;
-          const pAct = Math.max(actual === "H" ? pred.pH : actual === "D" ? pred.pD : pred.pA, 1e-15);
-          stats.blended.details.push({
-            home: testMatch.home, away: testMatch.away, date: testMatch.utcDate,
-            predictedScore: pred.topScoreline, actualScore: actualScore,
-            actualOutcome: actual, predictedOutcome: po,
-            outcomeCorrect: oc, scoreCorrect: sc,
-            brier: brier, logLoss: -Math.log(pAct),
-            xgHome: pred.xgHome, xgAway: pred.xgAway,
-            probHome: pred.pH, probDraw: pred.pD, probAway: pred.pA
-          });
-        }
-      }
-    }
-  }
+  // Brier / Log loss on 1X2
+  const av = [ao === "H" ? 1 : 0, ao === "D" ? 1 : 0, ao === "A" ? 1 : 0];
+  const pv = [pred.pH, pred.pD, pred.pA];
+  let brier = 0;
+  for (let i = 0; i < 3; i++) brier += Math.pow(pv[i] - av[i], 2);
+  brier /= 3;
+  const pActual = Math.max(ao === "H" ? pred.pH : ao === "D" ? pred.pD : pred.pA, 1e-15);
+  const logLoss = -Math.log(pActual);
 
-  const summarize = (s) => {
-    if (!s.total) return null;
-    return {
-      total: s.total, correct: s.correct, scoreCorrect: s.scoreCorrect,
-      outcomeAccuracy: s.correct / s.total,
-      scoreAccuracy: s.scoreCorrect / s.total,
-      byActual: {
-        H: { total: s.byActual.H[0], correct: s.byActual.H[1], accuracy: s.byActual.H[0] ? s.byActual.H[1] / s.byActual.H[0] : 0 },
-        D: { total: s.byActual.D[0], correct: s.byActual.D[1], accuracy: s.byActual.D[0] ? s.byActual.D[1] / s.byActual.D[0] : 0 },
-        A: { total: s.byActual.A[0], correct: s.byActual.A[1], accuracy: s.byActual.A[0] ? s.byActual.A[1] / s.byActual.A[0] : 0 }
-      }
-    };
-  };
-
-  const cur = summarize(stats.current);
-  const bl = summarize(stats.blended);
-
-  let winner = "current";
-  if (bl && cur && bl.outcomeAccuracy > cur.outcomeAccuracy) winner = "blended";
-
-  return {
-    seasonMatches: n,
-    testSize: n - MIN_TRAIN_MATCHES,
-    current: cur,
-    blended: bl,
-    winner,
-    currentDetails: stats.current.details,
-    blendedDetails: stats.blended.details
-  };
+  return { outcomeCorrect, dcCorrect, ouCorrect, bttsCorrect, scorelineCorrect, brier, logLoss, po, dcPred, ouPred, bttsPred };
 }
 
-// Helper: batch commit in safe chunks
-async function commitChunked(ops, label) {
+// Commit ops in 400-item batches
+async function commitChunked(ops) {
   for (let i = 0; i < ops.length; i += BATCH_SIZE) {
     const chunk = ops.slice(i, i + BATCH_SIZE);
     const batch = db.batch();
@@ -315,6 +268,123 @@ async function commitChunked(ops, label) {
   return ops.length;
 }
 
+// ============================================================
+// WALK-FORWARD GRADING OF ALL FINISHED MATCHES IN A LEAGUE
+// Trains on prior matches, predicts the next, grades all markets.
+// ============================================================
+async function gradeAllFinishedMatches(league, finishedCurrent, finishedPrev) {
+  const sorted = [...finishedCurrent].sort((a, b) => new Date(a.utcDate) - new Date(b.utcDate));
+  const ops = [];
+  let gradedCount = 0;
+
+  for (let i = 0; i < sorted.length; i++) {
+    const m = sorted[i];
+    if (m.homeGoals == null || m.awayGoals == null) continue;
+
+    // Train ONLY on prior matches in same season (no leakage) + previous season with lower weight
+    const priorCurrent = sorted.slice(0, i);
+    if (priorCurrent.length < 5 && finishedPrev.length < 20) continue;
+
+    const prevIds = new Set(finishedPrev.map(x => x.fixtureId));
+    const trainSet = [...finishedPrev, ...priorCurrent];
+    const model = fitFromMatches(trainSet, {
+      weightBySeasonFn: (x) => prevIds.has(x.fixtureId) ? PREV_SEASON_WEIGHT : 1.0
+    });
+    if (!model) continue;
+
+    const pred = predictOutcome(model, m.home, m.away);
+    if (!pred) continue;
+
+    const grade = gradeAllMarkets(pred, m.homeGoals, m.awayGoals);
+    const docId = String(m.fixtureId);
+
+    // Write to /accuracy/{fixtureId}
+    ops.push({
+      type: "set",
+      ref: db.collection("accuracy").doc(docId),
+      data: {
+        fixtureId: docId,
+        source: "sync",
+        homeTeam: m.home,
+        awayTeam: m.away,
+        leagueId: league.id,
+        leagueCode: league.code,
+        leagueName: league.name,
+        kickoff: Timestamp.fromDate(new Date(m.utcDate)),
+        predicted: {
+          xgHome: pred.xgHome,
+          xgAway: pred.xgAway,
+          probHome: pred.pH,
+          probDraw: pred.pD,
+          probAway: pred.pA,
+          pBTTS: pred.pBTTS,
+          pO25: pred.pO25,
+          topScoreline: pred.topScoreline,
+          topScorelineProb: pred.topScorelineProb
+        },
+        actual: {
+          homeGoals: m.homeGoals,
+          awayGoals: m.awayGoals,
+          outcome: outcomeOf(m.homeGoals, m.awayGoals),
+          scoreline: `${m.homeGoals}-${m.awayGoals}`
+        },
+        graded: {
+          outcomeCorrect: grade.outcomeCorrect,
+          scorelineCorrect: grade.scorelineCorrect,
+          dcCorrect: grade.dcCorrect,
+          ouCorrect: grade.ouCorrect,
+          bttsCorrect: grade.bttsCorrect,
+          brierScore: grade.brier,
+          logLoss: grade.logLoss,
+          predictedOutcome: grade.po,
+          predictedDC: grade.dcPred,
+          predictedOU: grade.ouPred,
+          predictedBTTS: grade.bttsPred
+        },
+        gradedAt: Timestamp.fromDate(new Date(m.utcDate)), // ordering = match date (newest first)
+        syncedAt: Timestamp.now()
+      }
+    });
+
+    // Also store prediction on /results/{fixtureId} so Last Gameweek/Results can show Predicted vs Final
+    ops.push({
+      type: "set",
+      ref: db.collection("results").doc(String(m.fixtureId)),
+      data: {
+        fixtureId: m.fixtureId,
+        homeTeam: m.home,
+        awayTeam: m.away,
+        homeGoals: m.homeGoals,
+        awayGoals: m.awayGoals,
+        leagueId: league.id,
+        leagueCode: league.code,
+        leagueName: league.name,
+        kickoff: Timestamp.fromDate(new Date(m.utcDate)),
+        status: m.status,
+        predictedScore: pred.topScoreline,
+        predictedScoreProb: pred.topScorelineProb,
+        predictedHomeProb: pred.pH,
+        predictedDrawProb: pred.pD,
+        predictedAwayProb: pred.pA,
+        predictedOutcome: grade.po,
+        fetchedAt: Timestamp.now()
+      }
+    });
+
+    gradedCount++;
+    // Flush batches periodically so memory stays small
+    if (ops.length >= BATCH_SIZE) {
+      await commitChunked(ops.splice(0, ops.length));
+    }
+  }
+
+  if (ops.length > 0) await commitChunked(ops);
+  return gradedCount;
+}
+
+// ============================================================
+// MAIN
+// ============================================================
 async function main() {
   const start = Date.now();
   console.log("sync.js started at", new Date().toISOString());
@@ -322,15 +392,7 @@ async function main() {
   console.log(`Base season: ${baseSeason}`);
 
   const runBacktest = process.env.RUN_BACKTEST === "1" || new Date().getUTCDay() === 0;
-  console.log(`Backtest enabled: ${runBacktest ? "YES (Sunday or RUN_BACKTEST=1)" : "NO (quota protection)"}`);
-
-  const modelDoc = await db.collection("models").doc("current").get();
-  const forcedApproach = modelDoc.exists ? modelDoc.data().forcedApproach : null;
-  const modelAge = modelDoc.exists ? Date.now() - modelDoc.data().updatedAt.toMillis() : Infinity;
-  const modelEmpty = !modelDoc.exists || !modelDoc.data()?.leagues || Object.keys(modelDoc.data().leagues || {}).length === 0;
-  const needsRefit = modelEmpty || modelAge > MODEL_MAX_AGE_MS;
-
-  console.log(`Refit: ${needsRefit ? "yes" : "no"} | Forced: ${forcedApproach || "auto"}`);
+  console.log(`Backtest enabled: ${runBacktest ? "YES (Sunday or RUN_BACKTEST=1)" : "NO"}`);
 
   const modelsByLeague = {};
   const seasonsUsed = {};
@@ -351,170 +413,67 @@ async function main() {
 
       console.log(`   ${finishedCurrent.length} finished, ${scheduled.length} upcoming`);
 
-      // Save finished matches to syncMatches (chunked)
+      // Save finished matches to syncMatches
       try {
-        const ops = finishedCurrent.map(m => {
-          const docId = league.code + "__" + m.fixtureId;
-          return {
-            type: "set",
-            ref: db.collection("syncMatches").doc(docId),
-            data: {
-              leagueCode: league.code,
-              leagueId: league.id,
-              leagueName: league.name,
-              fixtureId: m.fixtureId,
-              home: m.home,
-              away: m.away,
-              homeGoals: m.homeGoals,
-              awayGoals: m.awayGoals,
-              date: m.utcDate,
-              status: m.status
-            }
-          };
-        });
-        const opsWritten = await commitChunked(ops);
-        if (opsWritten > 0) console.log("   💾 Wrote " + opsWritten + " matches to syncMatches for tuning");
-      } catch (e) {
-        console.error("   Failed to write syncMatches:", e.message);
-      }
+        const ops = finishedCurrent.map(m => ({
+          type: "set",
+          ref: db.collection("syncMatches").doc(league.code + "__" + m.fixtureId),
+          data: {
+            leagueCode: league.code, leagueId: league.id, leagueName: league.name,
+            fixtureId: m.fixtureId, home: m.home, away: m.away,
+            homeGoals: m.homeGoals, awayGoals: m.awayGoals,
+            date: m.utcDate, status: m.status
+          }
+        }));
+        const written = await commitChunked(ops);
+        if (written > 0) console.log("   💾 Wrote " + written + " matches to syncMatches");
+      } catch (e) { console.error("   syncMatches failed:", e.message); }
 
+      // Previous season matches for blending
       let finishedPrev = [];
-      if (finishedCurrent.length >= 20) {
+      try {
         const { matches: prevMatches } = await getCompetitionMatches(league.code, baseSeason - 1);
         finishedPrev = prevMatches.filter(m =>
           m.homeGoals != null && m.awayGoals != null && ["FINISHED", "AWARDED"].includes(m.status)
         );
         console.log(`   ${finishedPrev.length} previous season matches`);
-      }
+      } catch (e) { console.log("   No previous season:", e.message); }
 
-      // ---- FULL WALK-FORWARD BACKTEST (only Sunday or RUN_BACKTEST=1) ----
-      let bt = null;
-      if (runBacktest && finishedCurrent.length >= MIN_TRAIN_MATCHES + 5) {
-        console.log(`   Running full walk-forward backtest (minTrain=${MIN_TRAIN_MATCHES})...`);
-        const tStart = Date.now();
-        bt = fullBacktest(finishedCurrent, finishedPrev);
-        const tElapsed = ((Date.now() - tStart) / 1000).toFixed(1);
-        if (bt) {
-          console.log(`   Backtest done in ${tElapsed}s — tested ${bt.testSize} matches`);
-          if (bt.current) {
-            const c = bt.current;
-            console.log(`      Current: ${(c.outcomeAccuracy * 100).toFixed(1)}% outcome (${c.correct}/${c.total}), ${(c.scoreAccuracy * 100).toFixed(1)}% scoreline`);
-            console.log(`         H: ${(c.byActual.H.accuracy * 100).toFixed(0)}% (${c.byActual.H.correct}/${c.byActual.H.total}) | D: ${(c.byActual.D.accuracy * 100).toFixed(0)}% (${c.byActual.D.correct}/${c.byActual.D.total}) | A: ${(c.byActual.A.accuracy * 100).toFixed(0)}% (${c.byActual.A.correct}/${c.byActual.A.total})`);
-          }
-          if (bt.blended) {
-            const b = bt.blended;
-            console.log(`      Blended: ${(b.outcomeAccuracy * 100).toFixed(1)}% outcome (${b.correct}/${b.total}), ${(b.scoreAccuracy * 100).toFixed(1)}% scoreline`);
-            console.log(`         H: ${(b.byActual.H.accuracy * 100).toFixed(0)}% (${b.byActual.H.correct}/${b.byActual.H.total}) | D: ${(b.byActual.D.accuracy * 100).toFixed(0)}% (${b.byActual.D.correct}/${b.byActual.D.total}) | A: ${(b.byActual.A.accuracy * 100).toFixed(0)}% (${b.byActual.A.correct}/${b.byActual.A.total})`);
-          }
-          console.log(`      Winner: ${bt.winner}`);
+      // ---- WALK-FORWARD GRADE ALL FINISHED MATCHES ----
+      const graded = await gradeAllFinishedMatches(league, finishedCurrent, finishedPrev);
+      totalGraded += graded;
+      console.log(`   Graded ${graded} finished matches (walk-forward, all markets)`);
 
-          // Persist backtest results to Firestore (chunked, quota-safe)
-          try {
-            const details = (bt.winner === "blended" && bt.blendedDetails && bt.blendedDetails.length)
-              ? bt.blendedDetails
-              : (bt.currentDetails || []);
-            if (details.length > 0) {
-              const ops = details.map(det => {
-                const rawKey = (det.home || "") + "|" + (det.away || "") + "|" + (det.date || "");
-                const hk = crypto.createHash("md5").update(rawKey).digest("hex").slice(0, 12);
-                const docId = "bt__" + league.code + "__" + hk;
-                const parts = (det.actualScore || "0-0").split("-");
-                return {
-                  type: "set",
-                  ref: db.collection("accuracy").doc(docId),
-                  data: {
-                    fixtureId: docId, source: "backtest",
-                    homeTeam: det.home, awayTeam: det.away,
-                    leagueId: league.id, leagueName: league.name,
-                    kickoff: det.date ? Timestamp.fromDate(new Date(det.date)) : Timestamp.now(),
-                    predicted: {
-                      xgHome: det.xgHome || 0, xgAway: det.xgAway || 0,
-                      probHome: det.probHome || 0, probDraw: det.probDraw || 0, probAway: det.probAway || 0,
-                      topScoreline: det.predictedScore || "?", topScorelineProb: 0
-                    },
-                    actual: {
-                      homeGoals: parseInt(parts[0], 10) || 0,
-                      awayGoals: parseInt(parts[1], 10) || 0,
-                      outcome: det.actualOutcome || "?", scoreline: det.actualScore || "?"
-                    },
-                    graded: {
-                      outcomeCorrect: !!det.outcomeCorrect,
-                      scorelineCorrect: !!det.scoreCorrect,
-                      brierScore: det.brier || 0, logLoss: det.logLoss || 0
-                    },
-                    gradedAt: Timestamp.now()
-                  }
-                };
-              });
-              const written = await commitChunked(ops);
-              console.log("   Wrote " + written + " backtest results to accuracy");
-            }
-          } catch (e) {
-            console.error("   Failed to write backtest results:", e.message);
-          }
-        }
-      } else if (!runBacktest) {
-        console.log(`   ⏭️ Backtest skipped (runs Sundays or RUN_BACKTEST=1)`);
-      } else {
-        console.log(`   Not enough matches for walk-forward (${finishedCurrent.length} < ${MIN_TRAIN_MATCHES + 5})`);
-      }
-
-      // Choose approach for final model
-      let chosen = "current";
-      if (bt && bt.winner === "blended" && finishedPrev.length > 0) chosen = "blended";
-      if (forcedApproach) chosen = forcedApproach;
-
-      // Fit final model
-      if (chosen === "blended" && finishedPrev.length > 0) {
-        const prevIds = new Set(finishedPrev.map(m => m.fixtureId));
-        modelsByLeague[league.code] = fitFromMatches(
-          [...finishedPrev, ...finishedCurrent],
-          { weightBySeasonFn: (m) => prevIds.has(m.fixtureId) ? PREV_SEASON_WEIGHT : 1.0 }
-        );
-      } else {
-        modelsByLeague[league.code] = fitFromMatches(finishedCurrent, {});
-      }
-
-      if (bt) {
-        await db.collection("backtests").doc(league.code).set({
-          leagueCode: league.code,
-          leagueName: league.name,
-          season: baseSeason,
-          seasonMatches: bt.seasonMatches,
-          testSize: bt.testSize,
-          current: bt.current,
-          blended: bt.blended,
-          winner: bt.winner,
-          chosen,
-          forced: !!forcedApproach,
-          updatedAt: Timestamp.now()
-        });
-      }
-
-      const model = modelsByLeague[league.code];
-      if (!model) { console.log(`   Could not fit final model`); await sleep(API_DELAY_MS); continue; }
+      // Final model: blend previous season + current season (with shrinkage)
+      const prevIds = new Set(finishedPrev.map(m => m.fixtureId));
+      const finalModel = fitFromMatches(
+        [...finishedPrev, ...finishedCurrent],
+        { weightBySeasonFn: (m) => prevIds.has(m.fixtureId) ? PREV_SEASON_WEIGHT : 1.0 }
+      ) || fitFromMatches(finishedCurrent, {});
+      if (!finalModel) { console.log("   Could not fit final model"); await sleep(API_DELAY_MS); continue; }
+      modelsByLeague[league.code] = finalModel;
       seasonsUsed[league.code] = baseSeason;
 
-      // Delete old predictions for this league (chunked)
+      // Delete old predictions for this league (only future ones should remain)
       try {
-        const oldSnap = await db.collection("predictions")
-          .where("leagueId", "==", league.id)
-          .get();
+        const oldSnap = await db.collection("predictions").where("leagueId", "==", league.id).get();
         if (!oldSnap.empty) {
           const delOps = oldSnap.docs.map(d => ({ type: "delete", ref: d.ref }));
           await commitChunked(delOps);
           console.log(`   🧹 Cleared ${oldSnap.size} stale predictions`);
         }
-      } catch (e) { console.error("Cleanup failed:", e.message); }
+      } catch (e) { console.error("   Cleanup failed:", e.message); }
 
-      // Predictions (with xG sanity filter + chunked)
+      // Predict upcoming (next matchday)
       const upcoming = getNextMatchday(scheduled);
       if (upcoming.length > 0) {
         const ops = [];
         for (const fx of upcoming) {
-          const pred = predictOutcome(model, fx.home, fx.away);
+          const pred = predictOutcome(finalModel, fx.home, fx.away);
           if (!pred) continue;
-          if (!isValidXg(pred.xgHome, pred.xgAway)) {
+          if (!Number.isFinite(pred.xgHome) || !Number.isFinite(pred.xgAway)
+              || pred.xgHome > 4.5 || pred.xgAway > 4.5
+              || pred.xgHome <= 0.15 || pred.xgAway <= 0.15) {
             totalSkippedXg++;
             continue;
           }
@@ -536,78 +495,7 @@ async function main() {
         if (ops.length > 0) {
           const n = await commitChunked(ops);
           totalPred += n;
-          console.log(`   ${n} predictions`);
-        }
-      }
-
-      // Results
-      const recent = finishedCurrent.slice(-15);
-      if (recent.length > 0) {
-        const resOps = recent.map(fx => ({
-          type: "set",
-          ref: db.collection("results").doc(String(fx.fixtureId)),
-          data: {
-            fixtureId: fx.fixtureId,
-            homeTeam: fx.home, awayTeam: fx.away,
-            homeGoals: fx.homeGoals, awayGoals: fx.awayGoals,
-            leagueId: league.id, leagueCode: league.code, leagueName: league.name,
-            kickoff: Timestamp.fromDate(new Date(fx.utcDate)),
-            status: fx.status, fetchedAt: Timestamp.now()
-          }
-        }));
-        await commitChunked(resOps);
-        totalRes += recent.length;
-
-        // Secondary 56-day backtest (only Sunday or RUN_BACKTEST=1)
-        if (runBacktest) {
-          try {
-            const bt2 = await backtestAutoLeague(league, finishedCurrent);
-            if (bt2) console.log(`   Backtest: ${bt2.written} graded (trained on ${bt2.trainN}, tested on ${bt2.testN})`);
-          } catch (e) { console.error("   Backtest failed:", e.message); }
-        }
-
-        console.log(`   ${recent.length} results`);
-
-        // Grade
-        const ids = recent.map(f => String(f.fixtureId));
-        const chunks = [];
-        for (let i = 0; i < ids.length; i += 30) chunks.push(ids.slice(i, i + 30));
-        for (const chunk of chunks) {
-          const snaps = await db.collection("predictions").where("fixtureId", "in", chunk).get();
-          if (snaps.empty) continue;
-          const gradeOps = [];
-          snaps.forEach(ds => {
-            const p = ds.data();
-            const fx = recent.find(f => f.fixtureId === p.fixtureId);
-            if (!fx) return;
-            const ao = outcomeOf(fx.homeGoals, fx.awayGoals);
-            const po = decideOutcome({ pH: p.probHome, pD: p.probDraw, pA: p.probAway });
-            const oc = po === ao;
-            const sc = p.topScoreline === `${fx.homeGoals}-${fx.awayGoals}`;
-            const av = [ao === "H" ? 1 : 0, ao === "D" ? 1 : 0, ao === "A" ? 1 : 0];
-            const pv = [p.probHome, p.probDraw, p.probAway];
-            let brier = 0;
-            for (let i = 0; i < 3; i++) brier += Math.pow(pv[i] - av[i], 2);
-            brier /= 3;
-            const pa = Math.max(ao === "H" ? p.probHome : ao === "D" ? p.probDraw : p.probAway, 1e-15);
-            const logLoss = -Math.log(pa);
-            gradeOps.push({
-              type: "set",
-              ref: db.collection("accuracy").doc(String(p.fixtureId)),
-              data: {
-                fixtureId: p.fixtureId,
-                homeTeam: p.homeTeam, awayTeam: p.awayTeam,
-                leagueId: p.leagueId, leagueName: p.leagueName,
-                kickoff: p.kickoff,
-                predicted: { xgHome: p.xgHome, xgAway: p.xgAway, probHome: p.probHome, probDraw: p.probDraw, probAway: p.probAway, topScoreline: p.topScoreline, topScorelineProb: p.topScorelineProb },
-                actual: { homeGoals: fx.homeGoals, awayGoals: fx.awayGoals, outcome: ao, scoreline: `${fx.homeGoals}-${fx.awayGoals}` },
-                graded: { outcomeCorrect: oc, scorelineCorrect: sc, brierScore: brier, logLoss },
-                gradedAt: Timestamp.now()
-              }
-            });
-            totalGraded++;
-          });
-          if (gradeOps.length > 0) await commitChunked(gradeOps);
+          console.log(`   ${n} upcoming predictions`);
         }
       }
 
@@ -619,16 +507,16 @@ async function main() {
   }
 
   await db.collection("models").doc("current").set({
-    leagues: modelsByLeague, seasons: seasonsUsed,
-    forcedApproach: forcedApproach || null,
-    updatedAt: Timestamp.now(), version: Date.now()
+    leagues: modelsByLeague,
+    seasons: seasonsUsed,
+    updatedAt: Timestamp.now(),
+    version: Date.now()
   });
-  console.log(`\n💾 Models saved: ${Object.keys(modelsByLeague).length} leagues`);
 
-  const elapsed = ((Date.now() - start) / 1000).toFixed(1);
   try { await recomputeAccuracyStats(); } catch (e) { console.error("Stats recompute failed:", e.message); }
 
-  console.log(`\n✅ Done in ${elapsed}s — ${totalPred} predictions, ${totalRes} results, ${totalGraded} graded${totalSkippedXg ? `, ${totalSkippedXg} skipped (bad xG)` : ""}`);
+  const elapsed = ((Date.now() - start) / 1000).toFixed(1);
+  console.log(`\n✅ Done in ${elapsed}s — ${totalPred} upcoming predictions, ${totalGraded} graded`);
 }
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -636,116 +524,32 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 main().catch(err => { console.error("💥 Fatal:", err); process.exit(1); });
 
 // ============================================================
-// BACKTEST — fit on pre-window data, grade the last N days.
-// ============================================================
-async function backtestAutoLeague(league, allFinished) {
-  if (!allFinished || allFinished.length < 30) return null;
-
-  const now = new Date();
-  const windowStart = new Date(now.getTime() - 56 * 24 * 60 * 60 * 1000);
-
-  const sorted = [...allFinished].sort((a, b) => new Date(a.utcDate) - new Date(b.utcDate));
-
-  const trainSet = sorted.filter(m => new Date(m.utcDate) < windowStart);
-  const testSet = sorted.filter(m => {
-    const d = new Date(m.utcDate);
-    return d >= windowStart && d <= now;
-  });
-
-  if (trainSet.length < 30 || testSet.length < 3) return null;
-
-  const model = fitFromMatches(trainSet);
-  if (!model) return null;
-
-  let written = 0;
-  const ops = [];
-
-  for (const m of testSet) {
-    const pred = predictOutcome(model, m.home, m.away);
-    if (!pred) continue;
-
-    const actual = m.homeGoals > m.awayGoals ? "H" : m.homeGoals < m.awayGoals ? "A" : "D";
-    const predicted = pred.pH >= pred.pD && pred.pH >= pred.pA ? "H"
-      : pred.pA >= pred.pD ? "A" : "D";
-    const outcomeCorrect = predicted === actual;
-    const actualScore = `${m.homeGoals}-${m.awayGoals}`;
-    const scorelineCorrect = pred.topScoreline === actualScore;
-
-    const av = [actual === "H" ? 1 : 0, actual === "D" ? 1 : 0, actual === "A" ? 1 : 0];
-    const pv = [pred.pH, pred.pD, pred.pA];
-    let brier = 0;
-    for (let i = 0; i < 3; i++) brier += Math.pow(pv[i] - av[i], 2);
-    brier /= 3;
-    const pActual = Math.max(
-      actual === "H" ? pred.pH : actual === "D" ? pred.pD : pred.pA,
-      1e-15
-    );
-    const logLoss = -Math.log(pActual);
-
-    const docId = `bt__${league.code}__${m.fixtureId}`;
-    ops.push({
-      type: "set",
-      ref: db.collection("accuracy").doc(docId),
-      data: {
-        fixtureId: docId,
-        source: "backtest",
-        homeTeam: m.home,
-        awayTeam: m.away,
-        leagueId: league.id,
-        leagueName: league.name,
-        kickoff: Timestamp.fromDate(new Date(m.utcDate)),
-        predicted: {
-          xgHome: pred.xgHome, xgAway: pred.xgAway,
-          probHome: pred.pH, probDraw: pred.pD, probAway: pred.pA,
-          topScoreline: pred.topScoreline,
-          topScorelineProb: pred.topScorelineProb
-        },
-        actual: {
-          homeGoals: m.homeGoals, awayGoals: m.awayGoals,
-          outcome: actual,
-          scoreline: actualScore
-        },
-        graded: {
-          outcomeCorrect, scorelineCorrect,
-          brierScore: brier, logLoss
-        },
-        gradedAt: Timestamp.now()
-      }
-    });
-    written++;
-  }
-
-  if (ops.length > 0) await commitChunked(ops);
-
-  return { written, trainN: trainSet.length, testN: testSet.length };
-}
-
-// ============================================================
-// RECOMPUTE ACCURACY STATS
+// RECOMPUTE ROLLING 30-DAY ACCURACY STATS (all markets)
 // ============================================================
 async function recomputeAccuracyStats() {
   const cutoff = new Date();
   cutoff.setDate(cutoff.getDate() - 30);
-  console.log(`📊 Recomputing accuracy stats (cutoff: ${cutoff.toISOString()})...`);
+  console.log(`📊 Recomputing accuracy stats...`);
 
   const snap = await db.collection("accuracy").get();
-  console.log(`   Found ${snap.size} docs in accuracy collection`);
+  console.log(`   Found ${snap.size} docs in accuracy`);
 
   const cutoffMs = cutoff.getTime();
   const byLeague = {};
   let total = 0, oc = 0, sc = 0, bs = 0, ll = 0;
+  let dcOk = 0, ouOk = 0, bttsOk = 0;
 
   snap.forEach(ds => {
     const d = ds.data();
     const g = d.graded;
     if (!g) return;
 
+    // Use actual match date for rolling window
     let tsMs = 0;
-    const t = d.gradedAt;
+    const t = d.kickoff;
     if (t) {
       if (typeof t.toDate === "function") tsMs = t.toDate().getTime();
       else if (t.seconds) tsMs = t.seconds * 1000;
-      else if (t instanceof Date) tsMs = t.getTime();
       else if (typeof t === "string") tsMs = new Date(t).getTime();
       else if (typeof t === "number") tsMs = t;
     }
@@ -754,18 +558,24 @@ async function recomputeAccuracyStats() {
     total++;
     if (g.outcomeCorrect) oc++;
     if (g.scorelineCorrect) sc++;
+    if (g.dcCorrect) dcOk++;
+    if (g.ouCorrect) ouOk++;
+    if (g.bttsCorrect) bttsOk++;
     bs += g.brierScore || 0;
     ll += g.logLoss || 0;
 
     const key = String(d.leagueId || "unknown");
     if (!byLeague[key]) byLeague[key] = {
       leagueId: d.leagueId, leagueName: d.leagueName,
-      total: 0, oc: 0, sc: 0, bs: 0, ll: 0
+      total: 0, oc: 0, sc: 0, dc: 0, ou: 0, btts: 0, bs: 0, ll: 0
     };
     const l = byLeague[key];
     l.total++;
     if (g.outcomeCorrect) l.oc++;
     if (g.scorelineCorrect) l.sc++;
+    if (g.dcCorrect) l.dc++;
+    if (g.ouCorrect) l.ou++;
+    if (g.bttsCorrect) l.btts++;
     l.bs += g.brierScore || 0;
     l.ll += g.logLoss || 0;
   });
@@ -779,6 +589,9 @@ async function recomputeAccuracyStats() {
       total: l.total,
       outcomeAccuracy: l.total ? l.oc / l.total : 0,
       scorelineAccuracy: l.total ? l.sc / l.total : 0,
+      dcAccuracy: l.total ? l.dc / l.total : 0,
+      ouAccuracy: l.total ? l.ou / l.total : 0,
+      bttsAccuracy: l.total ? l.btts / l.total : 0,
       avgBrierScore: l.total ? l.bs / l.total : 0,
       avgLogLoss: l.total ? l.ll / l.total : 0
     };
@@ -790,6 +603,9 @@ async function recomputeAccuracyStats() {
     scorelineCorrect: sc,
     outcomeAccuracy: total ? oc / total : 0,
     scorelineAccuracy: total ? sc / total : 0,
+    dcAccuracy: total ? dcOk / total : 0,
+    ouAccuracy: total ? ouOk / total : 0,
+    bttsAccuracy: total ? bttsOk / total : 0,
     avgBrierScore: total ? bs / total : 0,
     avgLogLoss: total ? ll / total : 0,
     byLeague: ls,
@@ -797,5 +613,5 @@ async function recomputeAccuracyStats() {
     updatedAt: Timestamp.now()
   });
 
-  console.log(`📈 Accuracy stats: ${total} graded in window, ${Object.keys(ls).length} leagues, written to rolling30d`);
+  console.log(`📈 Accuracy stats: ${total} in window, ${Object.keys(ls).length} leagues`);
 }

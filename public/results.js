@@ -1,13 +1,12 @@
 // ============================================================
-// Results page — shows Predicted Score vs Final Score with
-// ✓ / ✗ marks and color matching. Groups by league.
+// Results page — Predicted Score vs Final Score with ✓ / ✗
+// Uses prediction fields stored directly on /results docs.
 // ============================================================
 
-import { subscribeResults, subscribePredictions } from "./data-store.js";
+import { subscribeResults } from "./data-store.js";
 import { fmtDate } from "./lib.js";
 
 let allResults = [];
-let allPredictions = [];
 let resultsLeagueFilter = "";
 
 function escapeHtml(s) {
@@ -25,11 +24,6 @@ function toDate(k) {
 subscribeResults(results => {
   allResults = results;
   populateLeagueFilter();
-  renderResults();
-});
-
-subscribePredictions(preds => {
-  allPredictions = preds;
   renderResults();
 });
 
@@ -68,9 +62,6 @@ function renderResults() {
     return;
   }
 
-  const predsById = {};
-  allPredictions.forEach(p => { predsById[p.id] = p; });
-
   container.innerHTML = "";
 
   const byLeague = {};
@@ -88,36 +79,28 @@ function renderResults() {
     section.appendChild(h);
     const ul = document.createElement("ul");
     ul.className = "results-list-ul";
-    byLeague[league].forEach(r => ul.appendChild(renderResultRow(r, predsById[r.id])));
+    byLeague[league].forEach(r => ul.appendChild(renderResultRow(r)));
     section.appendChild(ul);
     container.appendChild(section);
   });
 }
 
-function renderResultRow(r, pred) {
+function renderResultRow(r) {
   const kickoff = toDate(r.kickoff);
   const finalH = r.homeGoals;
   const finalA = r.awayGoals;
   const finalScore = `${finalH}-${finalA}`;
 
-  let predScore = null;
-  let predHomeProb = null, predDrawProb = null, predAwayProb = null;
-  if (pred) {
-    predScore = pred.topScoreline || null;
-    predHomeProb = pred.probHome;
-    predDrawProb = pred.probDraw;
-    predAwayProb = pred.probAway;
-  }
+  const predScore = r.predictedScore || null;
+  const predHomeProb = r.predictedHomeProb ?? null;
+  const predDrawProb = r.predictedDrawProb ?? null;
+  const predAwayProb = r.predictedAwayProb ?? null;
 
   const actualOutcome = finalH > finalA ? "home" : finalH < finalA ? "away" : "draw";
-  let predictedOutcome = null;
-  if (predScore) {
+  let predictedOutcome = r.predictedOutcome || null;
+  if (!predictedOutcome && predScore) {
     const [ph, pa] = predScore.split("-").map(Number);
     predictedOutcome = ph > pa ? "home" : ph < pa ? "away" : "draw";
-  } else if (predHomeProb != null) {
-    if (predHomeProb >= predDrawProb && predHomeProb >= predAwayProb) predictedOutcome = "home";
-    else if (predAwayProb >= predDrawProb) predictedOutcome = "away";
-    else predictedOutcome = "draw";
   }
 
   const exactMatch = predScore && predScore === finalScore;

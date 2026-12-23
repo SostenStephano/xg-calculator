@@ -123,7 +123,7 @@
   <!-- ══════════════ RESULTS PAGE ══════════════ -->
   <section id="page-results" class="page hidden">
     <h1>Results</h1>
-    <p class="subtitle">Recent completed matches, grouped by league.</p>
+    <p class="subtitle">Recent completed matches, grouped by league. Predicted score vs final score.</p>
 
     <div class="filter-bar">
       <label for="resultsLeague">League:</label>
@@ -139,7 +139,7 @@
   <!-- ══════════════ ACCURACY PAGE ══════════════ -->
   <section id="page-accuracy" class="page hidden">
     <h1>Prediction Accuracy</h1>
-    <p class="subtitle">Rolling 30-day performance metrics.</p>
+    <p class="subtitle">Rolling 30-day performance metrics across all markets.</p>
 
     <div id="accuracyCard" class="card hidden">
       <h2>🎯 Overall Performance <span class="badge" id="accuracyBadge">30-day rolling</span></h2>
@@ -147,10 +147,14 @@
       <div class="grid-2">
         <div>
           <div class="stat-row"><span class="label">Total graded</span><span class="value" id="accTotal">—</span></div>
-          <div class="stat-row"><span class="label">Outcome accuracy (H/D/A)</span><span class="value" id="accOutcome">—</span></div>
+          <div class="stat-row"><span class="label">1X2 accuracy (H/D/A)</span><span class="value" id="accOutcome">—</span></div>
           <div class="stat-row"><span class="label">Exact scoreline accuracy</span><span class="value" id="accScoreline">—</span></div>
           <div class="stat-row"><span class="label">Avg Brier score</span><span class="value" id="accBrier">—</span></div>
           <div class="stat-row"><span class="label">Avg Log loss</span><span class="value" id="accLogLoss">—</span></div>
+          <div class="stat-row" id="accExtraMarkets">
+            <span class="label">Double Chance / O/U 2.5 / BTTS</span>
+            <span class="value" id="accExtraVals">—</span>
+          </div>
         </div>
         <div>
           <h3 class="section-title">Per-League Breakdown</h3>
@@ -177,7 +181,7 @@
 
     <div id="gradedCard" class="card hidden">
       <h2>🧾 Recently Graded Predictions</h2>
-      <p class="matrix-hint">🎯 = exact hit, ✅ = correct outcome, ❌ = miss</p>
+      <p class="matrix-hint">🎯 = exact hit, ✅ = correct 1X2, ❌ = miss · newest first</p>
       <ul id="gradedList" class="top-list"></ul>
     </div>
   </section>

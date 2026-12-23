@@ -1,9 +1,14 @@
 // ============================================================
 // BetPawa-style Fixtures View
-// - 1X2 shaded on #1 most likely scoreline outcome only
+// - Horizontal league pills
+// - Match cards with 1X2 odds
+// - Click league → 3 tabs: Last / Current / Next Gameweek
+// - Last Gameweek: shows Predicted vs Final with ✓ / ✗
+// - Click match → full detail view across all markets
+// - 1X2 shaded on #1 scoreline outcome only
 // - Double Chance shaded on options covering #1 scoreline
 // - BTTS / O/U / Clean Sheet / Multiscores shaded when all top 5 agree
-// - Last Gameweek shows Predicted Score vs Final Score with ✓ / ✗
+// - Correct Score: all top 5 green, #1 brightest
 // ============================================================
 
 import { subscribePredictions, subscribeResults, subscribeClosingOdds } from "./data-store.js";
@@ -76,6 +81,7 @@ function renderBetPawaView() {
   attachHomeViewEvents();
 }
 
+// ---------- Top-5 helpers ----------
 function getTop5Scores(stats) {
   return (stats.top5 || []).map(s => ({ k: s.k, h: s.h, p: s.p }));
 }
@@ -124,7 +130,7 @@ const MULTISCORE_GROUPS = [
   { label: "1-1, 2-2 or 3-3", test: (k, h) => [[1,1],[2,2],[3,3]].some(([a,b]) => a===k && b===h) },
 ];
 
-// ---------- Home view ----------
+// ---------- HOME VIEW ----------
 function renderHomeView() {
   const leagues = groupByLeague(allPredictions);
   const leagueList = Object.values(leagues).sort((a, b) => b.matches.length - a.matches.length);
@@ -166,13 +172,15 @@ function attachHomeViewEvents() {
   });
   document.querySelectorAll(".bp-match-card").forEach(card => {
     card.addEventListener("click", () => {
-      activeFixtureId = card.dataset.fid;
-      renderBetPawaView();
+      if (card.dataset.fid) {
+        activeFixtureId = card.dataset.fid;
+        renderBetPawaView();
+      }
     });
   });
 }
 
-// ---------- League view ----------
+// ---------- LEAGUE VIEW ----------
 function renderLeagueView(leagueName) {
   const leagueMatches = allPredictions.filter(p => p.leagueName === leagueName);
   const buckets = bucketByGameweek(leagueMatches);
@@ -180,23 +188,8 @@ function renderLeagueView(leagueName) {
   let list = buckets[tab] || [];
 
   if (tab === "last") {
-    // Combine results with stored predictions for grading comparison
     const resForLeague = allResults.filter(r => r.leagueName === leagueName);
-    const predsById = {};
-    allPredictions.forEach(p => { predsById[p.id] = p; });
-
-    if (resForLeague.length > 0) {
-      list = resForLeague.map(r => {
-        const pred = predsById[r.id] || null;
-        return { ...r, _isResult: true, _prediction: pred };
-      });
-    } else {
-      // Fallback: predictions whose kickoff is in the past
-      const now = Date.now();
-      list = leagueMatches
-        .filter(p => toDate(p.kickoff).getTime() < now - 2 * 3600 * 1000)
-        .map(p => ({ ...p, _isResult: true, _prediction: p }));
-    }
+    list = resForLeague.map(r => ({ ...r, _isResult: true }));
   }
 
   const matchesHtml = list.length
@@ -220,10 +213,15 @@ function renderLeagueView(leagueName) {
 function attachLeagueViewEvents() {
   const back = document.getElementById("bpBackHome");
   if (back) back.addEventListener("click", () => {
-    activeLeague = null; activeFixtureId = null; renderBetPawaView();
+    activeLeague = null;
+    activeFixtureId = null;
+    renderBetPawaView();
   });
   document.querySelectorAll(".bp-tab").forEach(btn => {
-    btn.addEventListener("click", () => { activeTab = btn.dataset.tab; renderBetPawaView(); });
+    btn.addEventListener("click", () => {
+      activeTab = btn.dataset.tab;
+      renderBetPawaView();
+    });
   });
   document.querySelectorAll(".bp-match-card").forEach(card => {
     card.addEventListener("click", () => {
@@ -235,13 +233,9 @@ function attachLeagueViewEvents() {
   });
 }
 
-// ============================================================
-// GRADED RESULT CARD (Last Gameweek & Results-style display)
-// Shows Predicted Score vs Final Score with ✓ / ✗ marks
-// ============================================================
+// ---------- GRADED RESULT CARD (Last Gameweek) ----------
 function renderGradedResultCard(r) {
-  const pred = r._prediction || null;
-  const kickoff = toDate(r.kickoff || pred?.kickoff);
+  const kickoff = toDate(r.kickoff);
   const day = kickoff.toLocaleDateString("en-GB", { weekday: "short" });
   const dateStr = `${kickoff.getDate()}/${kickoff.getMonth() + 1}`;
   const timeStr = fmtTime(kickoff);
@@ -250,82 +244,60 @@ function renderGradedResultCard(r) {
   const finalA = r.awayGoals;
   const finalScore = `${finalH}-${finalA}`;
 
-  // Determine predicted score if we have the stored prediction
-  let predScore = null;
-  let predHomeProb = null, predDrawProb = null, predAwayProb = null;
-  if (pred) {
-    if (pred.topScoreline) predScore = pred.topScoreline;
-    else if (isValidXg(pred)) {
-      const st = computeStats(pred.xgHome, pred.xgAway);
-      predScore = `${st.top5[0].k}-${st.top5[0].h}`;
-    }
-    predHomeProb = pred.probHome;
-    predDrawProb = pred.probDraw;
-    predAwayProb = pred.probAway;
-  }
+  const predScore = r.predictedScore || null;
+  const predHomeProb = r.predictedHomeProb ?? null;
+  const predDrawProb = r.predictedDrawProb ?? null;
+  const predAwayProb = r.predictedAwayProb ?? null;
 
-  // Compare
   const actualOutcome = finalH > finalA ? "home" : finalH < finalA ? "away" : "draw";
-  let predictedOutcome = null;
-  if (predScore) {
+  let predictedOutcome = r.predictedOutcome || null;
+  if (!predictedOutcome && predScore) {
     const [ph, pa] = predScore.split("-").map(Number);
     predictedOutcome = ph > pa ? "home" : ph < pa ? "away" : "draw";
-  } else if (predHomeProb != null) {
-    if (predHomeProb >= predDrawProb && predHomeProb >= predAwayProb) predictedOutcome = "home";
-    else if (predAwayProb >= predDrawProb) predictedOutcome = "away";
-    else predictedOutcome = "draw";
   }
 
   const exactMatch = predScore && predScore === finalScore;
   const outcomeMatch = predictedOutcome && predictedOutcome === actualOutcome;
 
-  // Visual classes
-  let finalScoreClass = "bp-final-score";
-  let predScoreClass = "bp-pred-score";
+  let finalCls = "bp-final-score";
+  let predCls = "bp-pred-score";
   let markHtml = "";
 
   if (exactMatch) {
-    finalScoreClass += " match-exact";
-    predScoreClass += " match-exact";
+    finalCls += " match-exact";
+    predCls += " match-exact";
     markHtml = '<span class="bp-mark bp-mark-ok">✓</span>';
   } else if (outcomeMatch) {
-    finalScoreClass += " match-outcome";
-    predScoreClass += " match-outcome-neutral";
+    finalCls += " match-outcome";
+    predCls += " match-outcome-neutral";
     markHtml = '<span class="bp-mark bp-mark-ok">✓</span>';
   } else if (predScore) {
-    finalScoreClass += " match-miss";
+    finalCls += " match-miss";
     markHtml = '<span class="bp-mark bp-mark-miss">✗</span>';
   }
 
-  const predScoreDisplay = predScore
-    ? `<span class="${predScoreClass}">${predScore}</span>`
-    : `<span class="bp-pred-empty">—</span>`;
-
   return `
-    <div class="bp-match-card bp-result-card" data-fid="${r.id || ""}">
-      <div class="bp-match-time">
-        ${timeStr} ${day} ${dateStr} · FT
-        ${markHtml}
-      </div>
+    <div class="bp-match-card bp-result-card">
+      <div class="bp-match-time">${timeStr} ${day} ${dateStr} · FT ${markHtml}</div>
       <div class="bp-match-teams">
         <div class="bp-match-team">${escapeHtml(r.homeTeam || "")}</div>
-        <div class="bp-final-score ${finalScoreClass}">${finalH} – ${finalA}</div>
+        <div class="${finalCls}">${finalH} – ${finalA}</div>
         <div class="bp-match-team">${escapeHtml(r.awayTeam || "")}</div>
       </div>
       <div class="bp-pred-line">
         <span class="bp-pred-label">Predicted:</span>
-        ${predScoreDisplay}
-        ${predHomeProb != null ? `
-          <span class="bp-pred-probs">
-            H/D/A ${(predHomeProb * 100).toFixed(0)}/${(predDrawProb * 100).toFixed(0)}/${(predAwayProb * 100).toFixed(0)}
-          </span>
-        ` : ""}
+        ${predScore
+          ? `<span class="${predCls}">${predScore}</span>`
+          : '<span class="bp-pred-empty">—</span>'}
+        ${predHomeProb != null
+          ? `<span class="bp-pred-probs">H/D/A ${(predHomeProb * 100).toFixed(0)}/${(predDrawProb * 100).toFixed(0)}/${(predAwayProb * 100).toFixed(0)}</span>`
+          : ""}
       </div>
     </div>
   `;
 }
 
-// ---------- Match card (upcoming list) ----------
+// ---------- MATCH CARD (upcoming list) ----------
 function renderMatchCard(p) {
   const kickoff = toDate(p.kickoff);
   const day = kickoff.toLocaleDateString("en-GB", { weekday: "short" });
@@ -366,7 +338,7 @@ function renderMatchCard(p) {
   `;
 }
 
-// ---------- Match detail view ----------
+// ---------- MATCH DETAIL VIEW ----------
 function renderMatchDetailView(fixtureId) {
   const p = allPredictions.find(x => x.id === fixtureId);
   if (!p) return '<div class="empty-msg">Match not found</div>';
