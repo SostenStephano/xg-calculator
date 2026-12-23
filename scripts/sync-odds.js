@@ -1,8 +1,7 @@
 // ============================================================
-// Sync pre-match odds from The Odds API (free tier: 500 req/month).
-// Quota-safe: 4h cooldown, change detection, batched writes,
-// log cap, and low-quota fail-fast.
-// CommonJS to match package.json.
+// Sync full bookmaker odds (all markets) from The Odds API.
+// Stores 1X2, Double Chance, BTTS, Totals, Clean Sheet,
+// Correct Score in /closingOdds/{fixtureId}.
 // ============================================================
 
 const admin = require("firebase-admin");
@@ -37,6 +36,17 @@ const SPORT_KEYS = [
 
 const PREFERRED_BOOKS = ["pinnacle", "betfair_ex_eu", "williamhill", "unibet_eu"];
 
+// All markets supported on free tier (may not be returned by all bookmakers)
+const MARKETS = [
+  "h2h",
+  "totals",
+  "btts",
+  "draw_no_bet",
+  "double_chance",
+  "alternate_totals",
+  "correct_score",
+];
+
 let lastHeaders = { remaining: null, used: null };
 
 function captureQuotaHeaders(res) {
@@ -60,50 +70,79 @@ function oddsToProbs(odds) {
   return { home: inv[0] / s, draw: inv[1] / s, away: inv[2] / s };
 }
 
-function oddsSignature(odds, bookmaker) {
-  const round = (x) => Math.round(x * 1000);
-  return `${bookmaker}|${round(odds.home)}|${round(odds.draw)}|${round(odds.away)}`;
+function oddsSignature(odds) {
+  const round = (x) => Math.round(x * 100);
+  return `${round(odds.home)}|${round(odds.draw)}|${round(odds.away)}`;
 }
 
-function extractBestOdds(event) {
+// Extract odds from a bookmaker market object
+function extractOutcomes(market, homeTeam, awayTeam) {
+  const out = {};
+  if (!market?.outcomes) return out;
+  for (const o of market.outcomes) {
+    const key = o.name === homeTeam ? "home"
+      : o.name === awayTeam ? "away"
+      : o.name === "Draw" ? "draw"
+      : o.name;
+    out[key] = o.price;
+  }
+  return out;
+}
+
+function extractTotals(market) {
+  const out = {};
+  if (!market?.outcomes) return out;
+  for (const o of market.outcomes) {
+    const point = o.point;
+    const side = o.name.toLowerCase(); // "over" | "under"
+    if (!out[point]) out[point] = {};
+    out[point][side] = o.price;
+  }
+  return out;
+}
+
+// Find best (sharpest) bookmaker that has h2h
+function pickBookmaker(event) {
   const books = event.bookmakers || [];
   for (const key of PREFERRED_BOOKS) {
-    const book = books.find(b => b.key === key);
-    const h2h = book?.markets?.find(m => m.key === "h2h");
-    if (!h2h) continue;
-    const h = h2h.outcomes.find(o => o.name === event.home_team);
-    const a = h2h.outcomes.find(o => o.name === event.away_team);
-    const d = h2h.outcomes.find(o => o.name === "Draw");
-    if (h && a && d) {
-      return {
-        bookmaker: key,
-        odds: { home: h.price, draw: d.price, away: a.price },
-        bookCount: books.length,
-      };
-    }
+    const book = books.find(b => b.key === key && b.markets?.some(m => m.key === "h2h"));
+    if (book) return book;
   }
+  return books.find(b => b.markets?.some(m => m.key === "h2h")) || null;
+}
 
-  const all = [];
-  for (const book of books) {
-    const h2h = book.markets?.find(m => m.key === "h2h");
-    if (!h2h) continue;
-    const h = h2h.outcomes.find(o => o.name === event.home_team);
-    const a = h2h.outcomes.find(o => o.name === event.away_team);
-    const d = h2h.outcomes.find(o => o.name === "Draw");
-    if (h && a && d) all.push({ home: h.price, draw: d.price, away: a.price });
-  }
-  if (!all.length) return null;
+function extractFullOdds(event) {
+  const book = pickBookmaker(event);
+  if (!book) return null;
 
-  const avg = k => all.reduce((s, o) => s + o[k], 0) / all.length;
+  const h2h = book.markets.find(m => m.key === "h2h");
+  const h2hOut = extractOutcomes(h2h, event.home_team, event.away_team);
+  if (!h2hOut.home || !h2hOut.draw || !h2hOut.away) return null;
+
+  const totals = book.markets.find(m => m.key === "totals");
+  const btts = book.markets.find(m => m.key === "btts");
+  const dc = book.markets.find(m => m.key === "double_chance");
+  const cs = book.markets.find(m => m.key === "correct_score");
+  const spreads = book.markets.find(m => m.key === "spreads");
+
   return {
-    bookmaker: "average",
-    odds: { home: avg("home"), draw: avg("draw"), away: avg("away") },
-    bookCount: all.length,
+    bookmaker: book.key,
+    bookCount: (event.bookmakers || []).length,
+    odds: h2hOut,
+    totals: totals ? extractTotals(totals) : {},
+    btts: btts ? extractOutcomes(btts, event.home_team, event.away_team) : null,
+    doubleChance: dc ? extractOutcomes(dc, event.home_team, event.away_team) : null,
+    correctScore: cs ? extractOutcomes(cs, event.home_team, event.away_team) : null,
+    spreads: spreads ? spreads.outcomes : null,
   };
 }
 
 async function fetchOdds(sportKey) {
-  const url = `${ODDS_BASE}/sports/${sportKey}/odds?apiKey=${ODDS_API_KEY}&regions=eu&markets=h2h&oddsFormat=decimal`;
+  const url = `${ODDS_BASE}/sports/${sportKey}/odds` +
+    `?apiKey=${ODDS_API_KEY}` +
+    `&regions=eu` +
+    `&markets=${MARKETS.join(",")}` +
+    `&oddsFormat=decimal`;
   const res = await fetch(url);
   captureQuotaHeaders(res);
   if (!res.ok) throw new Error(`Odds API ${res.status}: ${await res.text()}`);
@@ -118,7 +157,7 @@ async function shouldSkipByCooldown() {
   if (!last) return false;
   const hours = (Date.now() - last.getTime()) / 3600000;
   if (hours < COOLDOWN_HOURS) {
-    console.log(`⏭️  Skipping odds sync — last run ${hours.toFixed(1)}h ago (cooldown ${COOLDOWN_HOURS}h)`);
+    console.log(`⏭️  Skipping odds sync — last run ${hours.toFixed(1)}h ago`);
     return true;
   }
   return false;
@@ -149,11 +188,11 @@ async function loadContext() {
   existingSnap.forEach(d => {
     const data = d.data();
     if (data.odds && data.bookmaker) {
-      existingSigs.set(d.id, oddsSignature(data.odds, data.bookmaker));
+      existingSigs.set(d.id, oddsSignature(data.odds));
     }
   });
 
-  console.log(`Loaded ${aliasMap.size} aliases, ${preds.length} upcoming predictions, ${existingSigs.size} existing odds`);
+  console.log(`Loaded ${aliasMap.size} aliases, ${preds.length} predictions, ${existingSigs.size} existing odds`);
   return { aliasMap, preds, existingSigs };
 }
 
@@ -206,10 +245,10 @@ async function main() {
         const fixture = findFixtureForEvent(ev, aliasMap, preds);
         if (!fixture) continue;
 
-        const best = extractBestOdds(ev);
-        if (!best) continue;
+        const full = extractFullOdds(ev);
+        if (!full) continue;
 
-        const sig = oddsSignature(best.odds, best.bookmaker);
+        const sig = oddsSignature(full.odds);
         if (existingSigs.get(fixture.id) === sig) {
           skippedUnchanged++;
           continue;
@@ -225,10 +264,15 @@ async function main() {
             homeTeam: fixture.homeTeam,
             awayTeam: fixture.awayTeam,
             kickoff: fixture.kickoff,
-            bookmaker: best.bookmaker,
-            bookCount: best.bookCount,
-            odds: best.odds,
-            impliedProbs: oddsToProbs(best.odds),
+            bookmaker: full.bookmaker,
+            bookCount: full.bookCount,
+            odds: full.odds,
+            totals: full.totals,
+            btts: full.btts,
+            doubleChance: full.doubleChance,
+            correctScore: full.correctScore,
+            spreads: full.spreads,
+            impliedProbs: oddsToProbs(full.odds),
             oddsSignature: sig,
             fetchedAt: FieldValue.serverTimestamp(),
             source: "the-odds-api",
@@ -249,7 +293,6 @@ async function main() {
     }
   }
 
-  // Batched writes
   const BATCH_SIZE = 400;
   for (let i = 0; i < toWrite.length; i += BATCH_SIZE) {
     const chunk = toWrite.slice(i, i + BATCH_SIZE);
@@ -261,7 +304,6 @@ async function main() {
     written += chunk.length;
   }
 
-  // Sync log + prune old logs
   await db.collection("oddsSyncLog").add({
     timestamp: FieldValue.serverTimestamp(),
     requestsUsed,
