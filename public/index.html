@@ -8,6 +8,8 @@
 <script src="script.js" defer></script>
 <script type="module" src="firebase-config.js"></script>
 <script type="module" src="lib.js"></script>
+<script type="module" src="data-store.js"></script>
+<script type="module" src="fixtures-view.js"></script>
 <script type="module" src="app.js"></script>
 <script type="module" src="accumulator.js"></script>
 <script type="module" src="custom-leagues.js"></script>
@@ -36,32 +38,9 @@
 
 <main class="container">
 
-  <!-- ══════════════ FIXTURES PAGE ══════════════ -->
+  <!-- ══════════════ FIXTURES PAGE (BetPawa-style) ══════════════ -->
   <section id="page-fixtures" class="page">
-    <h1>Fixtures & Predictions</h1>
-    <p class="subtitle">Upcoming matches with xG-based predictions. Tap any fixture to expand.</p>
-
-    <div class="filter-bar">
-      <label for="fixturesLeague">League:</label>
-      <select id="fixturesLeague"><option value="">All leagues</option></select>
-      <span id="fixturesCount" class="badge">—</span>
-      <label for="fixturesSort" style="margin-left:12px;">Sort:</label>
-      <select id="fixturesSort">
-        <option value="kickoff">By kickoff time</option>
-        <option value="confidence">By confidence</option>
-        <option value="scoreline">By top scoreline %</option>
-      </select>
-      <label for="fixturesTime" style="margin-left:12px;">Show:</label>
-      <select id="fixturesTime">
-        <option value="upcoming" selected>Upcoming</option>
-        <option value="today">Today only</option>
-        <option value="all">All (incl. past)</option>
-      </select>
-    </div>
-
-    <div id="fixturesList" class="fixtures-list">
-      <div class="empty-msg">Loading fixtures…</div>
-    </div>
+    <div id="bpView"></div>
   </section>
 
   <!-- ACCUMULATOR PAGE -->

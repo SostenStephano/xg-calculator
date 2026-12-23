@@ -788,3 +788,341 @@ select:focus { outline: none; border-color: #38bdf8; }
   font-size: 0.82rem;
   line-height: 1.4;
 }
+/* ============================================================
+   BetPawa-style Fixtures View
+   ============================================================ */
+
+#bpView {
+  background: #0f172a;
+  color: #e2e8f0;
+  border-radius: 12px;
+  padding: 16px;
+}
+
+.bp-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 12px;
+}
+
+.bp-header-title {
+  font-size: 1.1rem;
+  font-weight: 700;
+  color: #f1f5f9;
+}
+
+.bp-header-count {
+  font-size: 0.85rem;
+  color: #94a3b8;
+}
+
+/* Horizontal league scroll */
+.bp-league-scroll {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding-bottom: 8px;
+  margin-bottom: 16px;
+  scrollbar-width: none;
+}
+
+.bp-league-scroll::-webkit-scrollbar { display: none; }
+
+.bp-league-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: #1e293b;
+  color: #e2e8f0;
+  border: 1px solid #334155;
+  border-radius: 20px;
+  padding: 8px 14px;
+  font-size: 0.85rem;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.bp-league-pill:hover {
+  background: #334155;
+  border-color: #38bdf8;
+}
+
+.bp-league-count {
+  background: #38bdf8;
+  color: #0f172a;
+  border-radius: 10px;
+  padding: 1px 8px;
+  font-size: 0.7rem;
+  font-weight: 700;
+}
+
+/* Match list */
+.bp-matches-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.bp-match-card {
+  background: #1e293b;
+  border: 1px solid #334155;
+  border-radius: 12px;
+  padding: 14px;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.bp-match-card:hover {
+  border-color: #38bdf8;
+  transform: translateY(-1px);
+}
+
+.bp-match-time {
+  font-size: 0.75rem;
+  color: #94a3b8;
+  margin-bottom: 8px;
+}
+
+.bp-match-teams {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 12px;
+}
+
+.bp-match-team {
+  font-size: 0.95rem;
+  font-weight: 600;
+  color: #f1f5f9;
+}
+
+/* Odds row */
+.bp-odds-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 8px;
+}
+
+.bp-odds-row.two-col {
+  grid-template-columns: 1fr 1fr;
+}
+
+.bp-odd-btn {
+  background: #0f172a;
+  border: 1px solid #334155;
+  border-radius: 8px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.bp-odd-btn:hover {
+  border-color: #38bdf8;
+  background: #164e63;
+}
+
+.bp-odd-btn.fav {
+  border-color: #f59e0b;
+  background: #78350f;
+}
+
+.bp-odd-label {
+  font-size: 0.7rem;
+  color: #94a3b8;
+  text-transform: uppercase;
+}
+
+.bp-odd-val {
+  font-size: 1rem;
+  font-weight: 700;
+  color: #38bdf8;
+}
+
+.bp-odd-btn.fav .bp-odd-val {
+  color: #fbbf24;
+}
+
+/* League view */
+.bp-league-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.bp-back-btn {
+  background: transparent;
+  border: 1px solid #334155;
+  color: #cbd5e1;
+  padding: 6px 12px;
+  border-radius: 6px;
+  font-size: 0.85rem;
+  cursor: pointer;
+}
+
+.bp-back-btn:hover { background: #334155; }
+
+.bp-league-title {
+  font-size: 1.1rem;
+  font-weight: 700;
+  color: #f1f5f9;
+}
+
+/* Tabs */
+.bp-tabs {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 16px;
+  overflow-x: auto;
+  padding-bottom: 4px;
+}
+
+.bp-tab {
+  background: transparent;
+  border: 1px solid #334155;
+  color: #cbd5e1;
+  padding: 8px 14px;
+  border-radius: 8px;
+  font-size: 0.8rem;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.bp-tab.active {
+  background: #38bdf8;
+  color: #0f172a;
+  border-color: #38bdf8;
+  font-weight: 700;
+}
+
+/* Match detail view */
+.bp-match-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.bp-detail-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.bp-detail-kickoff {
+  font-size: 0.85rem;
+  color: #94a3b8;
+}
+
+.bp-detail-teams {
+  text-align: center;
+  padding: 16px;
+  background: #1e293b;
+  border-radius: 12px;
+}
+
+.bp-detail-team.home {
+  font-size: 1.2rem;
+  font-weight: 700;
+  color: #38bdf8;
+}
+
+.bp-detail-team.away {
+  font-size: 1.2rem;
+  font-weight: 700;
+  color: #a78bfa;
+}
+
+.bp-detail-league {
+  font-size: 0.8rem;
+  color: #94a3b8;
+  margin-top: 4px;
+}
+
+/* Win probability bar */
+.bp-win-prob {
+  background: #1e293b;
+  border-radius: 12px;
+  padding: 14px;
+}
+
+.bp-win-title {
+  font-size: 0.75rem;
+  color: #94a3b8;
+  text-align: center;
+  margin-bottom: 12px;
+  letter-spacing: 0.05em;
+}
+
+.bp-win-bar-row {
+  display: flex;
+  justify-content: space-around;
+  margin-bottom: 8px;
+}
+
+.bp-win-pct {
+  font-size: 1.4rem;
+  font-weight: 700;
+  text-align: center;
+}
+
+.bp-win-pct.home { color: #38bdf8; }
+.bp-win-pct.draw { color: #fbbf24; }
+.bp-win-pct.away { color: #a78bfa; }
+.bp-win-pct small { font-size: 0.65rem; color: #94a3b8; }
+
+.bp-win-bar {
+  display: flex;
+  height: 6px;
+  border-radius: 3px;
+  overflow: hidden;
+  background: #0f172a;
+}
+
+.bp-win-seg { height: 100%; }
+.bp-win-seg.home { background: #38bdf8; }
+.bp-win-seg.draw { background: #fbbf24; }
+.bp-win-seg.away { background: #a78bfa; }
+
+/* Sections */
+.bp-section {
+  background: #1e293b;
+  border-radius: 12px;
+  padding: 14px;
+}
+
+.bp-section-title {
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: #cbd5e1;
+  margin-bottom: 12px;
+}
+
+.bp-ou-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.bp-score-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+  gap: 8px;
+}
+
+.bp-result-score {
+  font-family: 'Courier New', monospace;
+  font-size: 1.1rem;
+  font-weight: 700;
+  color: #f1f5f9;
+  text-align: center;
+}
+
+.bp-result-card { cursor: default; }
