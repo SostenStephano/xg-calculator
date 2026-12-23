@@ -1,6 +1,9 @@
 // ============================================================
-// BetPawa-style Fixtures View — uses REAL bookmaker odds
-// Green shading follows Top-5 scoreline consensus.
+// BetPawa-style Fixtures View
+// - 1X2 shaded on the #1 most likely scoreline outcome only
+// - Double Chance shaded on options covering the #1 scoreline
+// - BTTS / O/U / Clean Sheet / Multiscores shaded when all
+//   top-5 scorelines agree (no contradictions)
 // ============================================================
 
 import { subscribePredictions, subscribeResults, subscribeClosingOdds } from "./data-store.js";
@@ -77,28 +80,43 @@ function renderBetPawaView() {
 function getTop5Scores(stats) {
   return (stats.top5 || []).map(s => ({ k: s.k, h: s.h, p: s.p }));
 }
+
 function allTop5(top5, pred) {
   if (!top5 || top5.length === 0) return false;
   return top5.every(s => pred(s.k, s.h));
 }
-function consensus1x2(top5) {
-  let H = 0, D = 0, A = 0;
-  for (const s of top5) {
-    if (s.k > s.h) H++;
-    else if (s.k === s.h) D++;
-    else A++;
-  }
-  const max = Math.max(H, D, A);
+
+// Outcome of a single score
+function outcomeOf(k, h) {
+  if (k > h) return "home";
+  if (k < h) return "away";
+  return "draw";
+}
+
+// 1X2: shade ONLY the outcome matching the #1 scoreline
+function top1x2(top5) {
+  if (!top5 || top5.length === 0) return { home: false, draw: false, away: false };
+  const top = top5[0];
+  const o = outcomeOf(top.k, top.h);
   return {
-    home: H === max && H > 0,
-    draw: D === max && D > 0,
-    away: A === max && A > 0,
+    home: o === "home",
+    draw: o === "draw",
+    away: o === "away",
   };
 }
 
-const isHomeOrDraw = (k, h) => k >= h;
-const isAwayOrDraw = (k, h) => k <= h;
-const isHomeOrAway = (k, h) => k !== h;
+// Double Chance: shade every DC option that covers the #1 scoreline
+function topDoubleChance(top5) {
+  if (!top5 || top5.length === 0) return { "1X": false, "X2": false, "12": false };
+  const top = top5[0];
+  const o = outcomeOf(top.k, top.h);
+  return {
+    "1X": o === "home" || o === "draw",
+    "X2": o === "away" || o === "draw",
+    "12": o === "home" || o === "away",
+  };
+}
+
 const isBTTSYes = (k, h) => k > 0 && h > 0;
 const isBTTSNo  = (k, h) => k === 0 || h === 0;
 const overLine  = (line) => (k, h) => (k + h) > line;
@@ -223,7 +241,7 @@ function renderMatchCard(p) {
 
   const stats = isValidXg(p) ? computeStats(p.xgHome, p.xgAway) : null;
   const top5 = stats ? getTop5Scores(stats) : [];
-  const consensus = stats ? consensus1x2(top5) : {
+  const shade = stats ? top1x2(top5) : {
     home: p.probHome >= p.probDraw && p.probHome >= p.probAway,
     draw: p.probDraw > p.probHome && p.probDraw >= p.probAway,
     away: p.probAway > p.probHome && p.probAway > p.probDraw,
@@ -244,9 +262,9 @@ function renderMatchCard(p) {
         <div class="bp-match-team">${escapeHtml(p.awayTeam)}</div>
       </div>
       <div class="bp-odds-row">
-        ${box("1", o ? o.home.toFixed(2) : "—", consensus.home)}
-        ${box("X", o ? o.draw.toFixed(2) : "—", consensus.draw)}
-        ${box("2", o ? o.away.toFixed(2) : "—", consensus.away)}
+        ${box("1", o ? o.home.toFixed(2) : "—", shade.home)}
+        ${box("X", o ? o.draw.toFixed(2) : "—", shade.draw)}
+        ${box("2", o ? o.away.toFixed(2) : "—", shade.away)}
       </div>
     </div>
   `;
@@ -279,11 +297,16 @@ function renderMatchDetailView(fixtureId) {
   const oddsDoc = oddsByFixture[p.id];
   const stats = isValidXg(p) ? computeStats(p.xgHome, p.xgAway) : null;
   const top5 = stats ? getTop5Scores(stats) : [];
-  const consensus = stats ? consensus1x2(top5) : { home: false, draw: false, away: false };
+
+  const shade1x2 = stats ? top1x2(top5) : { home: false, draw: false, away: false };
+  const shadeDC = stats ? topDoubleChance(top5) : { "1X": false, "X2": false, "12": false };
 
   const pH = stats ? stats.pH : (p.probHome || 0);
   const pD = stats ? stats.pD : (p.probDraw || 0);
   const pA = stats ? stats.pA : (p.probAway || 0);
+
+  const topScore = top5[0];
+  const topScoreLabel = topScore ? `${topScore.k}-${topScore.h}` : "—";
 
   const winBarHtml = `
     <div class="bp-win-prob">
@@ -298,6 +321,7 @@ function renderMatchDetailView(fixtureId) {
         <div class="bp-win-seg draw" style="width:${pD * 100}%"></div>
         <div class="bp-win-seg away" style="width:${pA * 100}%"></div>
       </div>
+      <div class="bp-model-pick-line">Most likely score: <b>${topScoreLabel}</b></div>
     </div>
   `;
 
@@ -308,17 +332,17 @@ function renderMatchDetailView(fixtureId) {
   const o = oddsDoc?.odds;
   const odds1x2Html = `
     <div class="bp-section">
-      <div class="bp-section-title">∧ 1X2 | Full Time <span class="bp-model-hint">green = top-5 consensus</span></div>
+      <div class="bp-section-title">∧ 1X2 | Full Time <span class="bp-model-hint">green = #1 scoreline outcome</span></div>
       <div class="bp-odds-row">
-        <div class="bp-odd-btn ${consensus.home ? "fav" : ""}">
+        <div class="bp-odd-btn ${shade1x2.home ? "fav" : ""}">
           <span class="bp-odd-label">1</span>
           <span class="bp-odd-val">${o ? show(o.home) : probOdd(pH)}</span>
         </div>
-        <div class="bp-odd-btn ${consensus.draw ? "fav" : ""}">
+        <div class="bp-odd-btn ${shade1x2.draw ? "fav" : ""}">
           <span class="bp-odd-label">X</span>
           <span class="bp-odd-val">${o ? show(o.draw) : probOdd(pD)}</span>
         </div>
-        <div class="bp-odd-btn ${consensus.away ? "fav" : ""}">
+        <div class="bp-odd-btn ${shade1x2.away ? "fav" : ""}">
           <span class="bp-odd-label">2</span>
           <span class="bp-odd-val">${o ? show(o.away) : probOdd(pA)}</span>
         </div>
@@ -327,24 +351,21 @@ function renderMatchDetailView(fixtureId) {
   `;
 
   // ---- Double Chance ----
-  const dc1X = allTop5(top5, isHomeOrDraw);
-  const dcX2 = allTop5(top5, isAwayOrDraw);
-  const dc12 = allTop5(top5, isHomeOrAway);
   const dc = oddsDoc?.doubleChance;
   const p1X = pH + pD, pX2 = pD + pA, p12 = pH + pA;
   const dcHtml = `
     <div class="bp-section">
-      <div class="bp-section-title">∧ Double Chance | Full Time <span class="bp-model-hint">green = all top 5 support it</span></div>
+      <div class="bp-section-title">∧ Double Chance | Full Time <span class="bp-model-hint">green = covers #1 score</span></div>
       <div class="bp-odds-row">
-        <div class="bp-odd-btn ${dc1X ? "fav" : ""}">
+        <div class="bp-odd-btn ${shadeDC["1X"] ? "fav" : ""}">
           <span class="bp-odd-label">1X</span>
           <span class="bp-odd-val">${dc && dc["1X"] ? dc["1X"].toFixed(2) : probOdd(p1X)}</span>
         </div>
-        <div class="bp-odd-btn ${dcX2 ? "fav" : ""}">
+        <div class="bp-odd-btn ${shadeDC["X2"] ? "fav" : ""}">
           <span class="bp-odd-label">X2</span>
           <span class="bp-odd-val">${dc && dc["X2"] ? dc["X2"].toFixed(2) : probOdd(pX2)}</span>
         </div>
-        <div class="bp-odd-btn ${dc12 ? "fav" : ""}">
+        <div class="bp-odd-btn ${shadeDC["12"] ? "fav" : ""}">
           <span class="bp-odd-label">12</span>
           <span class="bp-odd-val">${dc && dc["12"] ? dc["12"].toFixed(2) : probOdd(p12)}</span>
         </div>
@@ -352,7 +373,7 @@ function renderMatchDetailView(fixtureId) {
     </div>
   `;
 
-  // ---- BTTS ----
+  // ---- BTTS (all top 5 must agree) ----
   let bttsHtml = "";
   if (stats) {
     const yesP = stats.pBTTS_yes;
@@ -377,7 +398,7 @@ function renderMatchDetailView(fixtureId) {
     `;
   }
 
-  // ---- Over/Under (uses totals map with point keys) ----
+  // ---- Over/Under (all top 5 must agree) ----
   let ouHtml = "";
   if (stats) {
     const totals = oddsDoc?.totals || {};
@@ -413,7 +434,7 @@ function renderMatchDetailView(fixtureId) {
     `;
   }
 
-  // ---- Clean Sheets (bookmaker if available, else model) ----
+  // ---- Clean Sheets (all top 5 must agree) ----
   let cleanSheetHtml = "";
   if (stats) {
     let pHomeCS = 0, pAwayCS = 0;
@@ -460,7 +481,7 @@ function renderMatchDetailView(fixtureId) {
     `;
   }
 
-  // ---- Correct Score (bookmaker if available) ----
+  // ---- Correct Score: shade top 5, brightest #1 ----
   let correctScoresHtml = "";
   if (stats) {
     const allScores = [];
@@ -501,10 +522,9 @@ function renderMatchDetailView(fixtureId) {
     `;
   }
 
-  // ---- Multiscores (uses model probs + book if given per score) ----
+  // ---- Multiscores (all top 5 must be inside the group) ----
   let multiscoresHtml = "";
   if (stats) {
-    const csBook = oddsDoc?.correctScore || {};
     const groupProbs = MULTISCORE_GROUPS.map(g => {
       let p = 0;
       const mg = stats.maxGoals;
