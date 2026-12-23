@@ -35,6 +35,13 @@ jobs:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
           ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
         run: node scripts/bootstrap-team-names.js
+              - name: Cleanup old backtest docs
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: |
+          cd scripts
+          node -e "const admin=require('firebase-admin');const sa=JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);admin.initializeApp({credential:admin.credential.cert(sa)});const db=admin.firestore();(async()=>{const s=await db.collection('accuracy').where('source','==','backtest').get();console.log('Deleting',s.size,'backtest docs');for(let i=0;i<s.docs.length;i+=400){const b=db.batch();s.docs.slice(i,i+400).forEach(d=>b.delete(d.ref));await b.commit();console.log('Deleted up to',Math.min(i+400,s.size))}console.log('Done');process.exit(0)})();"
 
       - name: Run odds sync
         env:
