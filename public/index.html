@@ -51,6 +51,12 @@
         <option value="confidence">By confidence</option>
         <option value="scoreline">By top scoreline %</option>
       </select>
+      <label for="fixturesTime" style="margin-left:12px;">Show:</label>
+      <select id="fixturesTime">
+        <option value="upcoming" selected>Upcoming</option>
+        <option value="today">Today only</option>
+        <option value="all">All (incl. past)</option>
+      </select>
     </div>
 
     <div id="fixturesList" class="fixtures-list">
@@ -61,7 +67,7 @@
   <!-- ACCUMULATOR PAGE -->
   <section id="page-accumulator" class="page hidden">
     <h1 id="accTitle">All Accumulator</h1>
-    <p class="subtitle">Auto-built from today\u0027s safest picks. One selection per league for diversity.</p>
+    <p class="subtitle">Auto-built from today's safest picks. One selection per league for diversity.</p>
 
     <div class="acc-tabs">
       <button class="acc-tab active" data-market="all">All</button>
@@ -135,8 +141,6 @@
       </div>
     </div>
   </section>
-
-
 
   <!-- ══════════════ RESULTS PAGE ══════════════ -->
   <section id="page-results" class="page hidden">
@@ -314,8 +318,6 @@ Bayern Munich,Bayer Leverkusen,3 - 0
     </div>
   </section>
 
-
-  
   <!-- DIAGNOSTIC CARD (temporary) -->
   <div id="diagCard" class="card" style="border-color:#dc2626;">
     <h2 style="color:#dc2626;">🔬 Diagnostics (temporary)</h2>

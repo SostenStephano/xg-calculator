@@ -509,13 +509,30 @@ export function findValueBet(modelProbs, marketProbs, threshold = 10) {
   const diffs = compareToMarket(modelProbs, marketProbs);
   let best = null;
   for (const side of ["home", "draw", "away"]) {
-    if (diffs[side] >= threshold) {
-      if (!best || diffs[side] > best.edge) {
-        best = { side, edge: diffs[side] };
+    const d = diffs[side];
+    // Ignore gaps > 25pp — those indicate bad xG data, not real value
+    if (d >= threshold && d <= 25) {
+      if (!best || d > best.edge) {
+        best = { side, edge: d };
       }
     }
   }
   return best;
+}
+
+export function findMarketFavourite(marketProbs) {
+  if (!marketProbs) return null;
+  const entries = [
+    { side: "home", prob: marketProbs.home },
+    { side: "draw", prob: marketProbs.draw },
+    { side: "away", prob: marketProbs.away },
+  ];
+  entries.sort((a, b) => b.prob - a.prob);
+  const top = entries[0];
+  if (top.prob >= 0.55) {
+    return { side: top.side, prob: top.prob };
+  }
+  return null;
 }
 
 export function calibrateProb(p, factor = 0.85) {

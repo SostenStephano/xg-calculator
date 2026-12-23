@@ -2,7 +2,7 @@ import { subscribePredictions, subscribeClosingOdds } from "./data-store.js";
 import {
   computeStats, buildTips, stars, confidenceClass,
   fmtDate, fmtTime, renderScoreMatrixTable,
-  compareToMarket, findValueBet
+  compareToMarket, findValueBet, findMarketFavourite
 } from "./lib.js";
 
 // ═══════════ ROUTER ═══════════
@@ -34,6 +34,7 @@ document.addEventListener("DOMContentLoaded", () => {
 let allPredictions = [];
 let fixturesLeagueFilter = "";
 let fixturesSortMode = "kickoff";
+let fixturesTimeFilter = "upcoming";
 let expandedIds = new Set();
 let closingOddsByFixture = {};
 
@@ -63,6 +64,9 @@ document.addEventListener("DOMContentLoaded", () => {
 
   const sortSel = document.getElementById("fixturesSort");
   if (sortSel) sortSel.addEventListener("change", e => { fixturesSortMode = e.target.value; renderFixtures(); });
+
+  const timeSel = document.getElementById("fixturesTime");
+  if (timeSel) timeSel.addEventListener("change", e => { fixturesTimeFilter = e.target.value; renderFixtures(); });
 });
 
 function getConfidence(p) {
@@ -82,13 +86,43 @@ function getConfidence(p) {
   return { score, level };
 }
 
+function isAbnormalXg(p) {
+  const h = p.xgHome, a = p.xgAway;
+  if (h == null || a == null) return true;
+  if (!Number.isFinite(h) || !Number.isFinite(a)) return true;
+  if (h <= 0.15 || a <= 0.15) return true;
+  if (h > 4.0 || a > 4.0) return true;
+  return false;
+}
+
+function isToday(kickoffDate) {
+  const now = new Date();
+  return kickoffDate.getFullYear() === now.getFullYear()
+    && kickoffDate.getMonth() === now.getMonth()
+    && kickoffDate.getDate() === now.getDate();
+}
+
 function renderFixtures() {
   const container = document.getElementById("fixturesList");
   if (!container) return;
 
+  const now = Date.now();
+
   let filtered = fixturesLeagueFilter
     ? allPredictions.filter(p => p.leagueName === fixturesLeagueFilter)
     : [...allPredictions];
+
+  if (fixturesTimeFilter === "upcoming") {
+    filtered = filtered.filter(p => {
+      const k = p.kickoff?.toDate ? p.kickoff.toDate() : new Date(p.kickoff || 0);
+      return k.getTime() >= now - 2 * 3600 * 1000;
+    });
+  } else if (fixturesTimeFilter === "today") {
+    filtered = filtered.filter(p => {
+      const k = p.kickoff?.toDate ? p.kickoff.toDate() : new Date(p.kickoff || 0);
+      return isToday(k);
+    });
+  }
 
   if (fixturesSortMode === "confidence") {
     filtered.sort((a, b) => getConfidence(b).score - getConfidence(a).score);
@@ -106,7 +140,7 @@ function renderFixtures() {
   if (countEl) countEl.textContent = `${filtered.length} match${filtered.length === 1 ? "" : "es"}`;
 
   if (filtered.length === 0) {
-    container.innerHTML = '<div class="empty-msg">No fixtures found. They appear after the next sync run.</div>';
+    container.innerHTML = '<div class="empty-msg">No fixtures found for this filter.</div>';
     return;
   }
 
@@ -128,11 +162,27 @@ function renderFixtures() {
 function renderFixtureCard(p) {
   const kickoff = p.kickoff?.toDate ? p.kickoff.toDate() : new Date(p.kickoff || 0);
   const conf = getConfidence(p);
+  const abnormal = isAbnormalXg(p);
+  const odds = closingOddsByFixture[p.id];
+  const fav = odds ? findMarketFavourite(odds.impliedProbs) : null;
+
   const card = document.createElement("div");
-  card.className = "fixture-card conf-" + conf.level;
+  card.className = "fixture-card conf-" + conf.level + (abnormal ? " conf-abnormal" : "");
   card.dataset.fid = p.id;
 
   const confBadge = `<span class="conf-badge ${conf.level}">${conf.score}%</span>`;
+
+  let favBadge = "";
+  if (fav) {
+    const favName = fav.side === "home" ? p.homeTeam
+      : fav.side === "away" ? p.awayTeam : "Draw";
+    const short = favName.length > 14 ? favName.slice(0, 12) + "…" : favName;
+    favBadge = `<span class="fav-badge" title="Bookmaker favourite">💹 ${escapeHtml(short)} ${(fav.prob * 100).toFixed(0)}%</span>`;
+  }
+
+  const xgInline = (p.xgHome != null && p.xgAway != null)
+    ? `<span class="fixture-xg-inline${abnormal ? " abnormal" : ""}">xG ${p.xgHome.toFixed(2)}–${p.xgAway.toFixed(2)}</span>`
+    : "";
 
   card.innerHTML = `
     <div class="fixture-header">
@@ -140,9 +190,11 @@ function renderFixtureCard(p) {
         <span class="fixture-team home">${escapeHtml(p.homeTeam)}</span>
         <span class="fixture-vs">vs</span>
         <span class="fixture-team away">${escapeHtml(p.awayTeam)}</span>
+        ${xgInline}
       </div>
       <div class="fixture-meta">
         ${confBadge}
+        ${favBadge}
         <span class="fixture-league${p.source === "custom" ? " custom-league" : ""}">${escapeHtml(p.leagueName || "")}</span>
         <span class="fixture-date">${fmtDate(kickoff)} · ${fmtTime(kickoff)}</span>
         <span class="chevron">▼</span>
@@ -174,53 +226,57 @@ function renderMarketSection(p, stats, odds) {
 
   const fmtPct = (x) => (x * 100).toFixed(1) + "%";
   const fmtDiff = (x) => (x >= 0 ? "+" : "") + x.toFixed(1) + "pp";
-  const diffCls = (x) => Math.abs(x) >= 10 ? "diff-large" : Math.abs(x) >= 5 ? "diff-med" : "";
+  const diffCls = (x) => Math.abs(x) >= 20 ? "diff-large" : Math.abs(x) >= 5 ? "diff-med" : "";
+
+  const row = (label, teamName, modelVal, marketVal, diffVal) => `
+    <div class="market-col">
+      <div class="market-label">${label}</div>
+      <div class="market-row">
+        <div class="m-name">${escapeHtml(teamName)}</div>
+        <div class="market-stats">
+          <div class="market-stat">
+            <div class="market-stat-label">Model</div>
+            <div class="market-stat-value model">${fmtPct(modelVal)}</div>
+          </div>
+          <div class="market-stat">
+            <div class="market-stat-label">Market</div>
+            <div class="market-stat-value market">${fmtPct(marketVal)}</div>
+          </div>
+          <div class="market-stat">
+            <div class="market-stat-label">Diff</div>
+            <div class="market-stat-value diff ${diffCls(diffVal)}">${fmtDiff(diffVal)}</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
 
   return `
-    <div class="market-section" style="margin-top:20px;">
+    <div class="market-section">
       <h3 class="section-title">
         💰 Market Comparison
         <span class="tip-hint">(${escapeHtml(odds.bookmaker)}, margin removed)</span>
       </h3>
+      <p class="market-subtitle">
+        <b>Model</b> = your xG Poisson prediction · <b>Market</b> = bookmaker implied probability · <b>Diff</b> = Model − Market
+      </p>
       <div class="market-grid">
-        <div class="market-col">
-          <div class="market-label">Home</div>
-          <div class="market-row">
-            <span class="m-name">${escapeHtml(p.homeTeam)}</span>
-            <span class="m-model">${fmtPct(modelProbs.pH)}</span>
-            <span class="m-market">${fmtPct(odds.impliedProbs.home)}</span>
-            <span class="m-diff ${diffCls(diffs.home)}">${fmtDiff(diffs.home)}</span>
-          </div>
-        </div>
-        <div class="market-col">
-          <div class="market-label">Draw</div>
-          <div class="market-row">
-            <span class="m-name">Draw</span>
-            <span class="m-model">${fmtPct(modelProbs.pD)}</span>
-            <span class="m-market">${fmtPct(odds.impliedProbs.draw)}</span>
-            <span class="m-diff ${diffCls(diffs.draw)}">${fmtDiff(diffs.draw)}</span>
-          </div>
-        </div>
-        <div class="market-col">
-          <div class="market-label">Away</div>
-          <div class="market-row">
-            <span class="m-name">${escapeHtml(p.awayTeam)}</span>
-            <span class="m-model">${fmtPct(modelProbs.pA)}</span>
-            <span class="m-market">${fmtPct(odds.impliedProbs.away)}</span>
-            <span class="m-diff ${diffCls(diffs.away)}">${fmtDiff(diffs.away)}</span>
-          </div>
-        </div>
+        ${row("Home", p.homeTeam, modelProbs.pH, odds.impliedProbs.home, diffs.home)}
+        ${row("Draw", "Draw", modelProbs.pD, odds.impliedProbs.draw, diffs.draw)}
+        ${row("Away", p.awayTeam, modelProbs.pA, odds.impliedProbs.away, diffs.away)}
       </div>
       ${valueBet ? `
         <div class="value-bet-banner">
-          ⚡ <b>Possible value:</b> ${valueBet.side === "home" ? escapeHtml(p.homeTeam) : valueBet.side === "away" ? escapeHtml(p.awayTeam) : "Draw"}
-          — model ${valueBet.edge.toFixed(1)}pp higher than market
+          ⚡ <b>Possible value:</b> ${
+            valueBet.side === "home" ? escapeHtml(p.homeTeam)
+            : valueBet.side === "away" ? escapeHtml(p.awayTeam)
+            : "Draw"
+          } — model ${valueBet.edge.toFixed(1)}pp higher than market
         </div>` : ""}
-      <div class="market-legend">
-        <span><b>Model</b> = your prediction</span>
-        <span><b>Market</b> = bookmaker implied</span>
-        <span><b>Diff</b> = model − market</span>
-      </div>
+      ${Math.max(Math.abs(diffs.home), Math.abs(diffs.draw), Math.abs(diffs.away)) > 25 ? `
+        <div class="data-warning-banner">
+          ⚠️ <b>Large model-market gap (&gt;25pp).</b> This usually means the stored xG for this match is outdated or incorrect, not a real value edge.
+        </div>` : ""}
     </div>
   `;
 }
@@ -228,6 +284,7 @@ function renderMarketSection(p, stats, odds) {
 function renderFixtureDetails(p, conf) {
   const stats = computeStats(p.xgHome, p.xgAway);
   const tips = buildTips(stats);
+  const abnormal = isAbnormalXg(p);
 
   const hPct = (stats.pH * 100).toFixed(1);
   const dPct = (stats.pD * 100).toFixed(1);
@@ -263,11 +320,17 @@ function renderFixtureDetails(p, conf) {
   const odds = closingOddsByFixture[p.id];
   const marketHtml = renderMarketSection(p, stats, odds);
 
+  const abnormalBanner = abnormal ? `
+    <div class="data-warning-banner" style="margin-top:12px;">
+      ⚠️ <b>Unusual xG data</b> (${p.xgHome.toFixed(2)} – ${p.xgAway.toFixed(2)}). Predictions for this match may be unreliable.
+    </div>` : "";
+
   return `
     <div class="conf-banner ${conf.level}">
       <span class="conf-dot"></span>
       <b>${confLabel}</b> · Score ${conf.score}/100
     </div>
+    ${abnormalBanner}
 
     <div class="xg-display" style="margin-top:12px;">
       <div class="xg-team home"><div class="name">${escapeHtml(p.homeTeam)}</div><div class="xg-val">${p.xgHome.toFixed(2)}</div><div class="goals-label">expected goals</div></div>
