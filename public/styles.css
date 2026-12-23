@@ -827,3 +827,121 @@ select:focus { outline: none; border-color: #38bdf8; }
   box-shadow: 0 0 0 2px #4ade80 inset, 0 0 12px rgba(74, 222, 128, 0.35);
 }
 .bp-odd-btn.top-score .bp-odd-val { color: #ffffff; }
+/* ============================================================
+   Graded result cards (Last Gameweek) — ✓ / ✗ coloring
+   ============================================================ */
+.bp-final-score {
+  font-family: 'Courier New', monospace;
+  font-size: 1.1rem;
+  font-weight: 700;
+  color: #f1f5f9;
+  text-align: center;
+  padding: 4px 10px;
+  border-radius: 6px;
+  background: #0f172a;
+}
+.bp-final-score.match-exact,
+.bp-pred-score.match-exact {
+  background: #14532d;
+  color: #86efac;
+  border: 1px solid #22c55e;
+}
+.bp-final-score.match-outcome {
+  background: #14532d;
+  color: #86efac;
+  border: 1px solid #22c55e;
+}
+.bp-final-score.match-miss {
+  background: #7f1d1d;
+  color: #fca5a5;
+  border: 1px solid #b91c1c;
+}
+.bp-pred-score {
+  font-family: 'Courier New', monospace;
+  font-size: 0.9rem;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 5px;
+  background: #0f172a;
+  color: #cbd5e1;
+  border: 1px solid #334155;
+}
+.bp-pred-score.match-outcome-neutral { color: #fbbf24; border-color: #78350f; }
+.bp-pred-empty { color: #64748b; }
+.bp-pred-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 0.8rem;
+  color: #94a3b8;
+}
+.bp-pred-label { font-size: 0.75rem; color: #64748b; }
+.bp-pred-probs { font-size: 0.72rem; color: #64748b; }
+.bp-mark { font-weight: 800; font-size: 1rem; margin-left: 6px; }
+.bp-mark-ok { color: #22c55e; }
+.bp-mark-miss { color: #ef4444; }
+
+/* ============================================================
+   Results page rows with predicted vs final + ✓ / ✗
+   ============================================================ */
+.rp-row {
+  display: grid;
+  grid-template-columns: 90px 1fr;
+  gap: 12px;
+  background: #1e293b;
+  border: 1px solid #334155;
+  border-radius: 8px;
+  padding: 10px 14px;
+  margin-bottom: 6px;
+}
+.rp-date { font-size: 0.75rem; color: #64748b; padding-top: 4px; }
+.rp-body { display: flex; flex-direction: column; gap: 6px; }
+.rp-teams { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+.rp-team { flex: 1; color: #cbd5e1; font-size: 0.9rem; }
+.rp-team.rp-winner { color: #38bdf8; font-weight: 700; }
+.rp-final {
+  font-family: 'Courier New', monospace;
+  font-weight: 700;
+  font-size: 1rem;
+  padding: 4px 10px;
+  border-radius: 6px;
+  background: #0f172a;
+  color: #f1f5f9;
+}
+.rp-final.rp-exact, .rp-pred.rp-exact { background: #14532d; color: #86efac; border: 1px solid #22c55e; }
+.rp-final.rp-outcome { background: #14532d; color: #86efac; border: 1px solid #22c55e; }
+.rp-final.rp-miss { background: #7f1d1d; color: #fca5a5; border: 1px solid #b91c1c; }
+.rp-pred {
+  font-family: 'Courier New', monospace;
+  font-size: 0.85rem;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 5px;
+  background: #0f172a;
+  color: #cbd5e1;
+  border: 1px solid #334155;
+}
+.rp-pred.rp-outcome-neutral { color: #fbbf24; border-color: #78350f; }
+.rp-pred-line { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 0.8rem; color: #94a3b8; }
+.rp-pred-label { font-size: 0.75rem; color: #64748b; }
+.rp-probs { font-size: 0.72rem; color: #64748b; }
+.rp-mark { font-weight: 800; font-size: 1rem; }
+.rp-mark-ok { color: #22c55e; }
+.rp-mark-miss { color: #ef4444; }
+
+/* ============================================================
+   Accuracy page market chips
+   ============================================================ */
+.acc-chips { display: inline-flex; gap: 4px; margin-top: 4px; flex-wrap: wrap; }
+.acc-chip {
+  font-size: 0.68rem;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: #0f172a;
+  border: 1px solid #334155;
+  color: #94a3b8;
+}
+.acc-chip.ok { background: #14532d; color: #86efac; border-color: #22c55e; }
+.acc-chip.miss { background: #7f1d1d; color: #fca5a5; border-color: #b91c1c; }

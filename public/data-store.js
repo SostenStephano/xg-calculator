@@ -1,6 +1,6 @@
 // ============================================================
 // Shared Firestore data store — ONE listener per collection,
-// shared across all pages. Replaces per-page onSnapshot calls.
+// shared across all pages.
 // ============================================================
 
 import {
@@ -59,7 +59,7 @@ function startResultsListener() {
   const q = query(
     collection(db, "results"),
     orderBy("kickoff", "desc"),
-    limit(100)
+    limit(200)
   );
 
   onSnapshot(q, snap => {
@@ -103,9 +103,7 @@ function startClosingOddsListener() {
 
   onSnapshot(q, snap => {
     closingOddsCache = {};
-    snap.forEach(d => {
-      closingOddsCache[d.id] = d.data();
-    });
+    snap.forEach(d => { closingOddsCache[d.id] = d.data(); });
     closingOddsLoaded = true;
     closingOddsSubs.forEach(fn => {
       try { fn(closingOddsCache); } catch (e) { console.error("odds sub error", e); }
@@ -124,4 +122,43 @@ export function subscribeClosingOdds(fn) {
 
 export function getClosingOdds() {
   return closingOddsCache;
+}
+
+// ---------- Accuracy ----------
+let accuracyCache = [];
+let accuracyLoaded = false;
+let accuracyStarted = false;
+const accuracySubs = new Set();
+
+function startAccuracyListener() {
+  if (accuracyStarted) return;
+  accuracyStarted = true;
+
+  const q = query(
+    collection(db, "accuracy"),
+    orderBy("gradedAt", "desc"),
+    limit(150)
+  );
+
+  onSnapshot(q, snap => {
+    accuracyCache = [];
+    snap.forEach(d => accuracyCache.push({ id: d.id, ...d.data() }));
+    accuracyLoaded = true;
+    accuracySubs.forEach(fn => {
+      try { fn(accuracyCache); } catch (e) { console.error("acc sub error", e); }
+    });
+  }, err => {
+    console.error("Accuracy listener error:", err.message);
+  });
+}
+
+export function subscribeAccuracy(fn) {
+  startAccuracyListener();
+  accuracySubs.add(fn);
+  if (accuracyLoaded) fn(accuracyCache);
+  return () => accuracySubs.delete(fn);
+}
+
+export function getAccuracy() {
+  return accuracyCache;
 }
