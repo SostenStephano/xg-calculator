@@ -811,3 +811,19 @@ select:focus { outline: none; border-color: #38bdf8; }
   font-weight: 400;
   margin-left: 6px;
 }
+/* Green shading for selected (consensus) boxes */
+.bp-odd-btn.fav {
+  border-color: #22c55e;
+  background: #14532d;
+  box-shadow: 0 0 0 1px #22c55e inset;
+}
+.bp-odd-btn.fav .bp-odd-label { color: #86efac; }
+.bp-odd-btn.fav .bp-odd-val   { color: #bbf7d0; }
+
+/* Top-1 correct score: brighter/distinct green */
+.bp-odd-btn.top-score {
+  border-color: #4ade80;
+  background: linear-gradient(180deg, #166534, #14532d);
+  box-shadow: 0 0 0 2px #4ade80 inset, 0 0 12px rgba(74, 222, 128, 0.35);
+}
+.bp-odd-btn.top-score .bp-odd-val { color: #ffffff; }
