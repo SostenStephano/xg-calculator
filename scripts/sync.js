@@ -1,5 +1,6 @@
 const admin = require("firebase-admin");
 const axios = require("axios");
+const crypto = require("crypto");
 
 const FD_TOKEN = process.env.FOOTBALL_DATA_TOKEN;
 const FD_BASE = "https://api.football-data.org/v4";
@@ -24,10 +25,11 @@ const RHO = -0.13;
 const MAX_GOALS = 9;
 const MODEL_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const API_DELAY_MS = 6500;
+const BATCH_SIZE = 400;
 
 // Walk-forward backtest config
-const MIN_TRAIN_MATCHES = 20;       // minimum matches needed before starting to test
-const PREV_SEASON_WEIGHT = 0.3;     // weight of previous season matches in blended mode
+const MIN_TRAIN_MATCHES = 20;
+const PREV_SEASON_WEIGHT = 0.3;
 
 if (!FD_TOKEN) { console.error("Missing FOOTBALL_DATA_TOKEN"); process.exit(1); }
 if (!SA_JSON) { console.error("Missing FIREBASE_SERVICE_ACCOUNT"); process.exit(1); }
@@ -36,7 +38,9 @@ let serviceAccount;
 try { serviceAccount = JSON.parse(SA_JSON); }
 catch (e) { serviceAccount = JSON.parse(Buffer.from(SA_JSON, "base64").toString("utf8")); }
 
-admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
+if (!admin.apps.length) {
+  admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
+}
 const db = admin.firestore();
 const Timestamp = admin.firestore.Timestamp;
 
@@ -154,6 +158,14 @@ function fitFromMatches(matches, opts = {}) {
   return { mu, muHome, teams, matchesUsed: n };
 }
 
+function isValidXg(xh, xa) {
+  if (xh == null || xa == null) return false;
+  if (!Number.isFinite(xh) || !Number.isFinite(xa)) return false;
+  if (xh <= 0.05 || xa <= 0.05) return false;
+  if (xh > 4.5 || xa > 4.5) return false;
+  return true;
+}
+
 function predictOutcome(model, home, away) {
   const h = model.teams[home], a = model.teams[away];
   if (!h || !a) return null;
@@ -165,11 +177,6 @@ function predictOutcome(model, home, away) {
   return { xgHome, xgAway, pH: o.pHome, pD: o.pDraw, pA: o.pAway, topScoreline: `${top.k}-${top.h}`, topScorelineProb: top.p };
 }
 
-
-
-
-// Draw-aware decision rule: if the draw probability is within 15% of the top
-// outcome, pick Draw. Real draw rate is ~25-27%; Poisson models underweight it.
 const DRAW_THRESHOLD = 0.15;
 function decideOutcome(pred) {
   const top = Math.max(pred.pH, pred.pA);
@@ -180,8 +187,6 @@ function outcomeOf(h, a) { return h > a ? "H" : h < a ? "A" : "D"; }
 
 // ============================================================
 // WALK-FORWARD FULL BACKTEST
-// For every finished match (from index MIN_TRAIN_MATCHES onward),
-// train on all PRIOR matches and predict the current one.
 // ============================================================
 function fullBacktest(currentSeasonFinished, prevSeasonFinished) {
   const sorted = [...currentSeasonFinished].sort((a, b) => new Date(a.utcDate) - new Date(b.utcDate));
@@ -296,11 +301,28 @@ function fullBacktest(currentSeasonFinished, prevSeasonFinished) {
   };
 }
 
+// Helper: batch commit in safe chunks
+async function commitChunked(ops, label) {
+  for (let i = 0; i < ops.length; i += BATCH_SIZE) {
+    const chunk = ops.slice(i, i + BATCH_SIZE);
+    const batch = db.batch();
+    for (const op of chunk) {
+      if (op.type === "set") batch.set(op.ref, op.data, op.options || { merge: true });
+      else if (op.type === "delete") batch.delete(op.ref);
+    }
+    await batch.commit();
+  }
+  return ops.length;
+}
+
 async function main() {
   const start = Date.now();
   console.log("sync.js started at", new Date().toISOString());
   const baseSeason = currentSeasonStart();
   console.log(`Base season: ${baseSeason}`);
+
+  const runBacktest = process.env.RUN_BACKTEST === "1" || new Date().getUTCDay() === 0;
+  console.log(`Backtest enabled: ${runBacktest ? "YES (Sunday or RUN_BACKTEST=1)" : "NO (quota protection)"}`);
 
   const modelDoc = await db.collection("models").doc("current").get();
   const forcedApproach = modelDoc.exists ? modelDoc.data().forcedApproach : null;
@@ -312,7 +334,7 @@ async function main() {
 
   const modelsByLeague = {};
   const seasonsUsed = {};
-  let totalPred = 0, totalRes = 0, totalGraded = 0;
+  let totalPred = 0, totalRes = 0, totalGraded = 0, totalSkippedXg = 0;
 
   for (const league of LEAGUES) {
     console.log(`\n═══ ${league.name} (${league.code}) ═══`);
@@ -329,16 +351,14 @@ async function main() {
 
       console.log(`   ${finishedCurrent.length} finished, ${scheduled.length} upcoming`);
 
-      // Save finished matches to syncMatches so the tuning page can use them
+      // Save finished matches to syncMatches (chunked)
       try {
-        const BATCH = 400;
-        let ops = 0;
-        for (let x = 0; x < finishedCurrent.length; x += BATCH) {
-          const chunk = finishedCurrent.slice(x, x + BATCH);
-          const batch = db.batch();
-          for (const m of chunk) {
-            const docId = league.code + "__" + m.fixtureId;
-            batch.set(db.collection("syncMatches").doc(docId), {
+        const ops = finishedCurrent.map(m => {
+          const docId = league.code + "__" + m.fixtureId;
+          return {
+            type: "set",
+            ref: db.collection("syncMatches").doc(docId),
+            data: {
               leagueCode: league.code,
               leagueId: league.id,
               leagueName: league.name,
@@ -349,12 +369,11 @@ async function main() {
               awayGoals: m.awayGoals,
               date: m.utcDate,
               status: m.status
-            }, { merge: true });
-          }
-          await batch.commit();
-          ops += chunk.length;
-        }
-        if (ops > 0) console.log("   💾 Wrote " + ops + " matches to syncMatches for tuning");
+            }
+          };
+        });
+        const opsWritten = await commitChunked(ops);
+        if (opsWritten > 0) console.log("   💾 Wrote " + opsWritten + " matches to syncMatches for tuning");
       } catch (e) {
         console.error("   Failed to write syncMatches:", e.message);
       }
@@ -368,9 +387,9 @@ async function main() {
         console.log(`   ${finishedPrev.length} previous season matches`);
       }
 
-      // ---- FULL WALK-FORWARD BACKTEST ----
+      // ---- FULL WALK-FORWARD BACKTEST (only Sunday or RUN_BACKTEST=1) ----
       let bt = null;
-      if (finishedCurrent.length >= MIN_TRAIN_MATCHES + 5) {
+      if (runBacktest && finishedCurrent.length >= MIN_TRAIN_MATCHES + 5) {
         console.log(`   Running full walk-forward backtest (minTrain=${MIN_TRAIN_MATCHES})...`);
         const tStart = Date.now();
         bt = fullBacktest(finishedCurrent, finishedPrev);
@@ -388,55 +407,54 @@ async function main() {
             console.log(`         H: ${(b.byActual.H.accuracy * 100).toFixed(0)}% (${b.byActual.H.correct}/${b.byActual.H.total}) | D: ${(b.byActual.D.accuracy * 100).toFixed(0)}% (${b.byActual.D.correct}/${b.byActual.D.total}) | A: ${(b.byActual.A.accuracy * 100).toFixed(0)}% (${b.byActual.A.correct}/${b.byActual.A.total})`);
           }
           console.log(`      Winner: ${bt.winner}`);
-        
-      // Persist backtest results to Firestore
-      try {
-        const details = (bt.winner === "blended" && bt.blendedDetails && bt.blendedDetails.length)
-          ? bt.blendedDetails
-          : (bt.currentDetails || []);
-        if (details.length > 0) {
-          const BATCH = 400;
-          let written = 0;
-          for (let x = 0; x < details.length; x += BATCH) {
-            const chunk = details.slice(x, x + BATCH);
-            const batch = db.batch();
-            for (const det of chunk) {
-              const rawKey = (det.home || "") + "|" + (det.away || "") + "|" + (det.date || "");
-              const hk = require("crypto").createHash("md5").update(rawKey).digest("hex").slice(0, 12);
-              const docId = "bt__" + league.code + "__" + hk;
-              const parts = (det.actualScore || "0-0").split("-");
-              batch.set(db.collection("accuracy").doc(docId), {
-                fixtureId: docId, source: "backtest",
-                homeTeam: det.home, awayTeam: det.away,
-                leagueId: league.id, leagueName: league.name,
-                kickoff: det.date ? Timestamp.fromDate(new Date(det.date)) : Timestamp.now(),
-                predicted: {
-                  xgHome: det.xgHome || 0, xgAway: det.xgAway || 0,
-                  probHome: det.probHome || 0, probDraw: det.probDraw || 0, probAway: det.probAway || 0,
-                  topScoreline: det.predictedScore || "?", topScorelineProb: 0
-                },
-                actual: {
-                  homeGoals: parseInt(parts[0], 10) || 0,
-                  awayGoals: parseInt(parts[1], 10) || 0,
-                  outcome: det.actualOutcome || "?", scoreline: det.actualScore || "?"
-                },
-                graded: {
-                  outcomeCorrect: !!det.outcomeCorrect,
-                  scorelineCorrect: !!det.scoreCorrect,
-                  brierScore: det.brier || 0, logLoss: det.logLoss || 0
-                },
-                gradedAt: Timestamp.now()
+
+          // Persist backtest results to Firestore (chunked, quota-safe)
+          try {
+            const details = (bt.winner === "blended" && bt.blendedDetails && bt.blendedDetails.length)
+              ? bt.blendedDetails
+              : (bt.currentDetails || []);
+            if (details.length > 0) {
+              const ops = details.map(det => {
+                const rawKey = (det.home || "") + "|" + (det.away || "") + "|" + (det.date || "");
+                const hk = crypto.createHash("md5").update(rawKey).digest("hex").slice(0, 12);
+                const docId = "bt__" + league.code + "__" + hk;
+                const parts = (det.actualScore || "0-0").split("-");
+                return {
+                  type: "set",
+                  ref: db.collection("accuracy").doc(docId),
+                  data: {
+                    fixtureId: docId, source: "backtest",
+                    homeTeam: det.home, awayTeam: det.away,
+                    leagueId: league.id, leagueName: league.name,
+                    kickoff: det.date ? Timestamp.fromDate(new Date(det.date)) : Timestamp.now(),
+                    predicted: {
+                      xgHome: det.xgHome || 0, xgAway: det.xgAway || 0,
+                      probHome: det.probHome || 0, probDraw: det.probDraw || 0, probAway: det.probAway || 0,
+                      topScoreline: det.predictedScore || "?", topScorelineProb: 0
+                    },
+                    actual: {
+                      homeGoals: parseInt(parts[0], 10) || 0,
+                      awayGoals: parseInt(parts[1], 10) || 0,
+                      outcome: det.actualOutcome || "?", scoreline: det.actualScore || "?"
+                    },
+                    graded: {
+                      outcomeCorrect: !!det.outcomeCorrect,
+                      scorelineCorrect: !!det.scoreCorrect,
+                      brierScore: det.brier || 0, logLoss: det.logLoss || 0
+                    },
+                    gradedAt: Timestamp.now()
+                  }
+                };
               });
+              const written = await commitChunked(ops);
+              console.log("   Wrote " + written + " backtest results to accuracy");
             }
-            await batch.commit();
-            written += chunk.length;
+          } catch (e) {
+            console.error("   Failed to write backtest results:", e.message);
           }
-          console.log("   Wrote " + written + " backtest results to accuracy");
         }
-      } catch (e) {
-        console.error("   Failed to write backtest results:", e.message);
-      }
-}
+      } else if (!runBacktest) {
+        console.log(`   ⏭️ Backtest skipped (runs Sundays or RUN_BACKTEST=1)`);
       } else {
         console.log(`   Not enough matches for walk-forward (${finishedCurrent.length} < ${MIN_TRAIN_MATCHES + 5})`);
       }
@@ -446,7 +464,7 @@ async function main() {
       if (bt && bt.winner === "blended" && finishedPrev.length > 0) chosen = "blended";
       if (forcedApproach) chosen = forcedApproach;
 
-      // Fit final model using chosen approach on ALL available data
+      // Fit final model
       if (chosen === "blended" && finishedPrev.length > 0) {
         const prevIds = new Set(finishedPrev.map(m => m.fixtureId));
         modelsByLeague[league.code] = fitFromMatches(
@@ -457,7 +475,6 @@ async function main() {
         modelsByLeague[league.code] = fitFromMatches(finishedCurrent, {});
       }
 
-      // Save backtest results
       if (bt) {
         await db.collection("backtests").doc(league.code).set({
           leagueCode: league.code,
@@ -478,69 +495,76 @@ async function main() {
       if (!model) { console.log(`   Could not fit final model`); await sleep(API_DELAY_MS); continue; }
       seasonsUsed[league.code] = baseSeason;
 
-      // Predictions
-      
-      
-      // Delete old predictions for this league before writing fresh ones
+      // Delete old predictions for this league (chunked)
       try {
         const oldSnap = await db.collection("predictions")
           .where("leagueId", "==", league.id)
           .get();
         if (!oldSnap.empty) {
-          const delBatch = db.batch();
-          oldSnap.forEach(d => delBatch.delete(d.ref));
-          await delBatch.commit();
+          const delOps = oldSnap.docs.map(d => ({ type: "delete", ref: d.ref }));
+          await commitChunked(delOps);
           console.log(`   🧹 Cleared ${oldSnap.size} stale predictions`);
         }
       } catch (e) { console.error("Cleanup failed:", e.message); }
 
-
+      // Predictions (with xG sanity filter + chunked)
       const upcoming = getNextMatchday(scheduled);
       if (upcoming.length > 0) {
-        const batch = db.batch();
-        let n = 0;
+        const ops = [];
         for (const fx of upcoming) {
           const pred = predictOutcome(model, fx.home, fx.away);
           if (!pred) continue;
-          const ref = db.collection("predictions").doc(String(fx.fixtureId));
-          batch.set(ref, {
-            fixtureId: fx.fixtureId,
-            homeTeam: fx.home, awayTeam: fx.away,
-            leagueId: league.id, leagueCode: league.code, leagueName: league.name,
-            kickoff: Timestamp.fromDate(new Date(fx.utcDate)),
-            xgHome: pred.xgHome, xgAway: pred.xgAway,
-            probHome: pred.pH, probDraw: pred.pD, probAway: pred.pA,
-            topScoreline: pred.topScoreline, topScorelineProb: pred.topScorelineProb,
-            generatedAt: Timestamp.now()
+          if (!isValidXg(pred.xgHome, pred.xgAway)) {
+            totalSkippedXg++;
+            continue;
+          }
+          ops.push({
+            type: "set",
+            ref: db.collection("predictions").doc(String(fx.fixtureId)),
+            data: {
+              fixtureId: fx.fixtureId,
+              homeTeam: fx.home, awayTeam: fx.away,
+              leagueId: league.id, leagueCode: league.code, leagueName: league.name,
+              kickoff: Timestamp.fromDate(new Date(fx.utcDate)),
+              xgHome: pred.xgHome, xgAway: pred.xgAway,
+              probHome: pred.pH, probDraw: pred.pD, probAway: pred.pA,
+              topScoreline: pred.topScoreline, topScorelineProb: pred.topScorelineProb,
+              generatedAt: Timestamp.now()
+            }
           });
-          n++;
         }
-        if (n > 0) { await batch.commit(); totalPred += n; console.log(`   ${n} predictions`); }
+        if (ops.length > 0) {
+          const n = await commitChunked(ops);
+          totalPred += n;
+          console.log(`   ${n} predictions`);
+        }
       }
 
       // Results
       const recent = finishedCurrent.slice(-15);
       if (recent.length > 0) {
-        const batch = db.batch();
-        for (const fx of recent) {
-          const ref = db.collection("results").doc(String(fx.fixtureId));
-          batch.set(ref, {
+        const resOps = recent.map(fx => ({
+          type: "set",
+          ref: db.collection("results").doc(String(fx.fixtureId)),
+          data: {
             fixtureId: fx.fixtureId,
             homeTeam: fx.home, awayTeam: fx.away,
             homeGoals: fx.homeGoals, awayGoals: fx.awayGoals,
             leagueId: league.id, leagueCode: league.code, leagueName: league.name,
             kickoff: Timestamp.fromDate(new Date(fx.utcDate)),
             status: fx.status, fetchedAt: Timestamp.now()
-          });
-        }
-        await batch.commit();
+          }
+        }));
+        await commitChunked(resOps);
         totalRes += recent.length;
 
-        // Run 3-week backtest on this league
-        try {
-          const bt = await backtestAutoLeague(league, finishedCurrent);
-          if (bt) console.log(`   Backtest: ${bt.written} graded (trained on ${bt.trainN}, tested on ${bt.testN})`);
-        } catch (e) { console.error("   Backtest failed:", e.message); }
+        // Secondary 56-day backtest (only Sunday or RUN_BACKTEST=1)
+        if (runBacktest) {
+          try {
+            const bt2 = await backtestAutoLeague(league, finishedCurrent);
+            if (bt2) console.log(`   Backtest: ${bt2.written} graded (trained on ${bt2.trainN}, tested on ${bt2.testN})`);
+          } catch (e) { console.error("   Backtest failed:", e.message); }
+        }
 
         console.log(`   ${recent.length} results`);
 
@@ -551,7 +575,7 @@ async function main() {
         for (const chunk of chunks) {
           const snaps = await db.collection("predictions").where("fixtureId", "in", chunk).get();
           if (snaps.empty) continue;
-          const gb = db.batch();
+          const gradeOps = [];
           snaps.forEach(ds => {
             const p = ds.data();
             const fx = recent.find(f => f.fixtureId === p.fixtureId);
@@ -567,20 +591,23 @@ async function main() {
             brier /= 3;
             const pa = Math.max(ao === "H" ? p.probHome : ao === "D" ? p.probDraw : p.probAway, 1e-15);
             const logLoss = -Math.log(pa);
-            const ref = db.collection("accuracy").doc(String(p.fixtureId));
-            gb.set(ref, {
-              fixtureId: p.fixtureId,
-              homeTeam: p.homeTeam, awayTeam: p.awayTeam,
-              leagueId: p.leagueId, leagueName: p.leagueName,
-              kickoff: p.kickoff,
-              predicted: { xgHome: p.xgHome, xgAway: p.xgAway, probHome: p.probHome, probDraw: p.probDraw, probAway: p.probAway, topScoreline: p.topScoreline, topScorelineProb: p.topScorelineProb },
-              actual: { homeGoals: fx.homeGoals, awayGoals: fx.awayGoals, outcome: ao, scoreline: `${fx.homeGoals}-${fx.awayGoals}` },
-              graded: { outcomeCorrect: oc, scorelineCorrect: sc, brierScore: brier, logLoss },
-              gradedAt: Timestamp.now()
+            gradeOps.push({
+              type: "set",
+              ref: db.collection("accuracy").doc(String(p.fixtureId)),
+              data: {
+                fixtureId: p.fixtureId,
+                homeTeam: p.homeTeam, awayTeam: p.awayTeam,
+                leagueId: p.leagueId, leagueName: p.leagueName,
+                kickoff: p.kickoff,
+                predicted: { xgHome: p.xgHome, xgAway: p.xgAway, probHome: p.probHome, probDraw: p.probDraw, probAway: p.probAway, topScoreline: p.topScoreline, topScorelineProb: p.topScorelineProb },
+                actual: { homeGoals: fx.homeGoals, awayGoals: fx.awayGoals, outcome: ao, scoreline: `${fx.homeGoals}-${fx.awayGoals}` },
+                graded: { outcomeCorrect: oc, scorelineCorrect: sc, brierScore: brier, logLoss },
+                gradedAt: Timestamp.now()
+              }
             });
             totalGraded++;
           });
-          await gb.commit();
+          if (gradeOps.length > 0) await commitChunked(gradeOps);
         }
       }
 
@@ -601,7 +628,7 @@ async function main() {
   const elapsed = ((Date.now() - start) / 1000).toFixed(1);
   try { await recomputeAccuracyStats(); } catch (e) { console.error("Stats recompute failed:", e.message); }
 
-  console.log(`\n✅ Done in ${elapsed}s — ${totalPred} predictions, ${totalRes} results, ${totalGraded} graded`);
+  console.log(`\n✅ Done in ${elapsed}s — ${totalPred} predictions, ${totalRes} results, ${totalGraded} graded${totalSkippedXg ? `, ${totalSkippedXg} skipped (bad xG)` : ""}`);
 }
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -631,9 +658,7 @@ async function backtestAutoLeague(league, allFinished) {
   if (!model) return null;
 
   let written = 0;
-  const BATCH = 400;
-  let batch = db.batch();
-  let count = 0;
+  const ops = [];
 
   for (const m of testSet) {
     const pred = predictOutcome(model, m.home, m.away);
@@ -657,53 +682,46 @@ async function backtestAutoLeague(league, allFinished) {
     );
     const logLoss = -Math.log(pActual);
 
-    // Deterministic ID: bt__LEAGUE__fixtureId
     const docId = `bt__${league.code}__${m.fixtureId}`;
-    const ref = db.collection("accuracy").doc(docId);
-    batch.set(ref, {
-      fixtureId: docId,
-      source: "backtest",
-      homeTeam: m.home,
-      awayTeam: m.away,
-      leagueId: league.id,
-      leagueName: league.name,
-      kickoff: Timestamp.fromDate(new Date(m.utcDate)),
-      predicted: {
-        xgHome: pred.xgHome, xgAway: pred.xgAway,
-        probHome: pred.pH, probDraw: pred.pD, probAway: pred.pA,
-        topScoreline: pred.topScoreline,
-        topScorelineProb: pred.topScorelineProb
-      },
-      actual: {
-        homeGoals: m.homeGoals, awayGoals: m.awayGoals,
-        outcome: actual,
-        scoreline: actualScore
-      },
-      graded: {
-        outcomeCorrect, scorelineCorrect,
-        brierScore: brier, logLoss
-      },
-      gradedAt: Timestamp.now()
+    ops.push({
+      type: "set",
+      ref: db.collection("accuracy").doc(docId),
+      data: {
+        fixtureId: docId,
+        source: "backtest",
+        homeTeam: m.home,
+        awayTeam: m.away,
+        leagueId: league.id,
+        leagueName: league.name,
+        kickoff: Timestamp.fromDate(new Date(m.utcDate)),
+        predicted: {
+          xgHome: pred.xgHome, xgAway: pred.xgAway,
+          probHome: pred.pH, probDraw: pred.pD, probAway: pred.pA,
+          topScoreline: pred.topScoreline,
+          topScorelineProb: pred.topScorelineProb
+        },
+        actual: {
+          homeGoals: m.homeGoals, awayGoals: m.awayGoals,
+          outcome: actual,
+          scoreline: actualScore
+        },
+        graded: {
+          outcomeCorrect, scorelineCorrect,
+          brierScore: brier, logLoss
+        },
+        gradedAt: Timestamp.now()
+      }
     });
-
     written++;
-    count++;
-    if (count >= BATCH) {
-      await batch.commit();
-      batch = db.batch();
-      count = 0;
-    }
   }
 
-  if (count > 0) await batch.commit();
+  if (ops.length > 0) await commitChunked(ops);
 
   return { written, trainN: trainSet.length, testN: testSet.length };
 }
 
 // ============================================================
 // RECOMPUTE ACCURACY STATS
-// Reads ALL accuracy docs, filters by gradedAt (robust to type),
-// writes rolling 30-day summary to accuracyStats/rolling30d.
 // ============================================================
 async function recomputeAccuracyStats() {
   const cutoff = new Date();
@@ -722,7 +740,6 @@ async function recomputeAccuracyStats() {
     const g = d.graded;
     if (!g) return;
 
-    // Robust timestamp extraction
     let tsMs = 0;
     const t = d.gradedAt;
     if (t) {
@@ -732,7 +749,6 @@ async function recomputeAccuracyStats() {
       else if (typeof t === "string") tsMs = new Date(t).getTime();
       else if (typeof t === "number") tsMs = t;
     }
-    // If timestamp is unknown, include the doc (assume recent)
     if (tsMs && tsMs < cutoffMs) return;
 
     total++;
