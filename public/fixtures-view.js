@@ -1,9 +1,6 @@
 // ============================================================
 // BetPawa-style Fixtures View
-// - Horizontal league pills
-// - Match cards with 1X2 odds
-// - Click league → 3 tabs (Last / Current / Next gameweek)
-// - Click match → full prediction + market odds detail page
+// Fire badge (🔥) = Model's predicted most likely option
 // ============================================================
 
 import { subscribePredictions, subscribeResults, subscribeClosingOdds } from "./data-store.js";
@@ -32,15 +29,6 @@ function isValidXg(p) {
   return p && Number.isFinite(p.xgHome) && Number.isFinite(p.xgAway)
     && p.xgHome > 0.15 && p.xgAway > 0.15
     && p.xgHome < 4.5 && p.xgAway < 4.5;
-}
-
-function oddsTo1x2Display(odds) {
-  if (!odds) return null;
-  return {
-    home: odds.home.toFixed(2),
-    draw: odds.draw.toFixed(2),
-    away: odds.away.toFixed(2),
-  };
 }
 
 function bucketByGameweek(matches) {
@@ -95,6 +83,17 @@ function renderBetPawaView() {
   }
   container.innerHTML = renderHomeView();
   attachHomeViewEvents();
+}
+
+// Helper: figure out model's top 1X2 pick
+function getModelTop1x2(p) {
+  const pH = p.probHome || 0;
+  const pD = p.probDraw || 0;
+  const pA = p.probAway || 0;
+  const max = Math.max(pH, pD, pA);
+  if (max === pH) return "home";
+  if (max === pD) return "draw";
+  return "away";
 }
 
 function renderHomeView() {
@@ -212,6 +211,9 @@ function attachLeagueViewEvents() {
   });
 }
 
+// ============================================================
+// MATCH CARD (list view) — Fire badge on MODEL'S 1X2 pick
+// ============================================================
 function renderMatchCard(p) {
   const kickoff = toDate(p.kickoff);
   const day = kickoff.toLocaleDateString("en-GB", { weekday: "short" });
@@ -219,45 +221,35 @@ function renderMatchCard(p) {
   const timeStr = fmtTime(kickoff);
 
   const odds = oddsByFixture[p.id];
-  const o = oddsTo1x2Display(odds?.odds);
+  const o = odds?.odds;
 
-  let oddsHtml = "";
+  const modelPick = getModelTop1x2(p);
+
+  const oddBtn = (label, value, pickKey, extraClass = "") => {
+    const isFire = modelPick === pickKey;
+    return `
+      <div class="bp-odd-btn ${isFire ? "fav" : ""} ${extraClass}">
+        <span class="bp-odd-label">${label}</span>
+        <span class="bp-odd-val">${isFire ? "🔥 " : ""}${value}</span>
+      </div>
+    `;
+  };
+
+  let oddsHtml;
   if (o) {
-    const minOdd = Math.min(odds.odds.home, odds.odds.draw, odds.odds.away);
-    const favIsHome = odds.odds.home === minOdd;
-    const favIsAway = odds.odds.away === minOdd;
-
     oddsHtml = `
       <div class="bp-odds-row">
-        <div class="bp-odd-btn ${favIsHome ? "fav" : ""}">
-          <span class="bp-odd-label">1</span>
-          <span class="bp-odd-val">${favIsHome ? "🔥 " : ""}${o.home}</span>
-        </div>
-        <div class="bp-odd-btn">
-          <span class="bp-odd-label">X</span>
-          <span class="bp-odd-val">${o.draw}</span>
-        </div>
-        <div class="bp-odd-btn ${favIsAway ? "fav" : ""}">
-          <span class="bp-odd-label">2</span>
-          <span class="bp-odd-val">${favIsAway ? "🔥 " : ""}${o.away}</span>
-        </div>
+        ${oddBtn("1", o.home.toFixed(2), "home")}
+        ${oddBtn("X", o.draw.toFixed(2), "draw")}
+        ${oddBtn("2", o.away.toFixed(2), "away")}
       </div>
     `;
   } else {
     oddsHtml = `
       <div class="bp-odds-row">
-        <div class="bp-odd-btn">
-          <span class="bp-odd-label">1</span>
-          <span class="bp-odd-val">${(p.probHome * 100).toFixed(0)}%</span>
-        </div>
-        <div class="bp-odd-btn">
-          <span class="bp-odd-label">X</span>
-          <span class="bp-odd-val">${(p.probDraw * 100).toFixed(0)}%</span>
-        </div>
-        <div class="bp-odd-btn">
-          <span class="bp-odd-label">2</span>
-          <span class="bp-odd-val">${(p.probAway * 100).toFixed(0)}%</span>
-        </div>
+        ${oddBtn("1", ((p.probHome || 0) * 100).toFixed(0) + "%", "home")}
+        ${oddBtn("X", ((p.probDraw || 0) * 100).toFixed(0) + "%", "draw")}
+        ${oddBtn("2", ((p.probAway || 0) * 100).toFixed(0) + "%", "away")}
       </div>
     `;
   }
@@ -292,6 +284,9 @@ function renderResultCard(r) {
   `;
 }
 
+// ============================================================
+// MATCH DETAIL VIEW — Fire badge on model's top option per market
+// ============================================================
 function renderMatchDetailView(fixtureId) {
   const p = allPredictions.find(x => x.id === fixtureId);
   if (!p) return '<div class="empty-msg">Match not found</div>';
@@ -300,19 +295,24 @@ function renderMatchDetailView(fixtureId) {
   const odds = oddsByFixture[p.id];
   const stats = isValidXg(p) ? computeStats(p.xgHome, p.xgAway) : null;
 
-  const marketProbs = odds?.impliedProbs || {
-    home: stats?.pH || p.probHome || 0,
-    draw: stats?.pD || p.probDraw || 0,
-    away: stats?.pA || p.probAway || 0,
+  // Use model probabilities if stats available; otherwise fall back to stored prediction
+  const modelProbs = stats ? {
+    home: stats.pH,
+    draw: stats.pD,
+    away: stats.pA,
+  } : {
+    home: p.probHome || 0,
+    draw: p.probDraw || 0,
+    away: p.probAway || 0,
   };
 
-  const homeProb = marketProbs.home || 0;
-  const drawProb = marketProbs.draw || 0;
-  const awayProb = marketProbs.away || 0;
+  const homeProb = modelProbs.home;
+  const drawProb = modelProbs.draw;
+  const awayProb = modelProbs.away;
 
   const winBarHtml = `
     <div class="bp-win-prob">
-      <div class="bp-win-title">WIN PROBABILITY</div>
+      <div class="bp-win-title">MODEL WIN PROBABILITY</div>
       <div class="bp-win-bar-row">
         <div class="bp-win-pct home">${(homeProb * 100).toFixed(0)}%</div>
         <div class="bp-win-pct draw">${(drawProb * 100).toFixed(0)}%<br><small>DRAW</small></div>
@@ -326,79 +326,222 @@ function renderMatchDetailView(fixtureId) {
     </div>
   `;
 
+  // ---- 1X2 ----
   const o = odds?.odds;
+  const top1x2 = homeProb >= drawProb && homeProb >= awayProb ? "home"
+    : drawProb >= awayProb ? "draw" : "away";
+
   const odds1x2Html = `
     <div class="bp-section">
-      <div class="bp-section-title">∧ 1X2 | Full Time</div>
+      <div class="bp-section-title">∧ 1X2 | Full Time <span class="bp-model-hint">🔥 = Model top pick</span></div>
       <div class="bp-odds-row">
-        <div class="bp-odd-btn">
+        <div class="bp-odd-btn ${top1x2 === "home" ? "fav" : ""}">
           <span class="bp-odd-label">1</span>
-          <span class="bp-odd-val">${o ? o.home.toFixed(2) : "—"}</span>
+          <span class="bp-odd-val">${top1x2 === "home" ? "🔥 " : ""}${o ? o.home.toFixed(2) : "—"}</span>
         </div>
-        <div class="bp-odd-btn">
+        <div class="bp-odd-btn ${top1x2 === "draw" ? "fav" : ""}">
           <span class="bp-odd-label">X</span>
-          <span class="bp-odd-val">${o ? o.draw.toFixed(2) : "—"}</span>
+          <span class="bp-odd-val">${top1x2 === "draw" ? "🔥 " : ""}${o ? o.draw.toFixed(2) : "—"}</span>
         </div>
-        <div class="bp-odd-btn">
+        <div class="bp-odd-btn ${top1x2 === "away" ? "fav" : ""}">
           <span class="bp-odd-label">2</span>
-          <span class="bp-odd-val">${o ? o.away.toFixed(2) : "—"}</span>
+          <span class="bp-odd-val">${top1x2 === "away" ? "🔥 " : ""}${o ? o.away.toFixed(2) : "—"}</span>
         </div>
       </div>
     </div>
   `;
 
-  const dcHtml = stats ? `
+  // ---- Double Chance ----
+  const p1X = modelProbs.home + modelProbs.draw;
+  const pX2 = modelProbs.draw + modelProbs.away;
+  const p12 = modelProbs.home + modelProbs.away;
+  const topDC = p1X >= pX2 && p1X >= p12 ? "1X"
+    : pX2 >= p12 ? "X2" : "12";
+
+  const dcHtml = `
     <div class="bp-section">
       <div class="bp-section-title">∧ Double Chance | Full Time</div>
       <div class="bp-odds-row">
-        <div class="bp-odd-btn">
+        <div class="bp-odd-btn ${topDC === "1X" ? "fav" : ""}">
           <span class="bp-odd-label">1X</span>
-          <span class="bp-odd-val">${(1 / (stats.pH + stats.pD)).toFixed(2)}</span>
+          <span class="bp-odd-val">${topDC === "1X" ? "🔥 " : ""}${p1X > 0 ? (1 / p1X).toFixed(2) : "—"}</span>
         </div>
-        <div class="bp-odd-btn">
+        <div class="bp-odd-btn ${topDC === "X2" ? "fav" : ""}">
           <span class="bp-odd-label">X2</span>
-          <span class="bp-odd-val">${(1 / (stats.pD + stats.pA)).toFixed(2)}</span>
+          <span class="bp-odd-val">${topDC === "X2" ? "🔥 " : ""}${pX2 > 0 ? (1 / pX2).toFixed(2) : "—"}</span>
         </div>
-        <div class="bp-odd-btn">
+        <div class="bp-odd-btn ${topDC === "12" ? "fav" : ""}">
           <span class="bp-odd-label">12</span>
-          <span class="bp-odd-val">${(1 / (stats.pH + stats.pA)).toFixed(2)}</span>
+          <span class="bp-odd-val">${topDC === "12" ? "🔥 " : ""}${p12 > 0 ? (1 / p12).toFixed(2) : "—"}</span>
         </div>
       </div>
     </div>
-  ` : "";
+  `;
 
-  const bttsHtml = stats ? `
-    <div class="bp-section">
-      <div class="bp-section-title">∧ Both Teams To Score | Full Time</div>
-      <div class="bp-odds-row two-col">
-        <div class="bp-odd-btn">
-          <span class="bp-odd-label">Yes</span>
-          <span class="bp-odd-val">${(1 / stats.pBTTS_yes).toFixed(2)}</span>
-        </div>
-        <div class="bp-odd-btn">
-          <span class="bp-odd-label">No</span>
-          <span class="bp-odd-val">${(1 / (1 - stats.pBTTS_yes)).toFixed(2)}</span>
+  // ---- BTTS ----
+  let bttsHtml = "";
+  if (stats) {
+    const yesProb = stats.pBTTS_yes;
+    const noProb = 1 - yesProb;
+    const bttsYes = yesProb >= noProb;
+    bttsHtml = `
+      <div class="bp-section">
+        <div class="bp-section-title">∧ Both Teams To Score | Full Time</div>
+        <div class="bp-odds-row two-col">
+          <div class="bp-odd-btn ${bttsYes ? "fav" : ""}">
+            <span class="bp-odd-label">Yes</span>
+            <span class="bp-odd-val">${bttsYes ? "🔥 " : ""}${yesProb > 0 ? (1 / yesProb).toFixed(2) : "—"}</span>
+          </div>
+          <div class="bp-odd-btn ${!bttsYes ? "fav" : ""}">
+            <span class="bp-odd-label">No</span>
+            <span class="bp-odd-val">${!bttsYes ? "🔥 " : ""}${noProb > 0 ? (1 / noProb).toFixed(2) : "—"}</span>
+          </div>
         </div>
       </div>
-    </div>
-  ` : "";
+    `;
+  }
 
-  const ouHtml = stats ? `
-    <div class="bp-section">
-      <div class="bp-section-title">∧ Over/Under | Full Time</div>
-      <div class="bp-ou-grid">
-        ${renderOverUnderRow("Over 0.5", "Under 0.5", 1 - (stats.pO15 ? 1 - stats.pO15 : 0), 1 - stats.pO15)}
-        ${renderOverUnderRow("Over 1.5", "Under 1.5", stats.pO15, 1 - stats.pO15)}
-        ${renderOverUnderRow("Over 2.5", "Under 2.5", stats.pO25, 1 - stats.pO25)}
-        ${renderOverUnderRow("Over 3.5", "Under 3.5", stats.pO35, 1 - stats.pO35)}
-        ${renderOverUnderRow("Over 4.5", "Under 4.5", stats.pO45, 1 - stats.pO45)}
+  // ---- Over/Under lines ----
+  let ouHtml = "";
+  if (stats) {
+    const lines = [
+      { line: "0.5", over: 1 - (stats.pO15 ? 1 - stats.pO15 : 0) },
+      { line: "1.5", over: stats.pO15 },
+      { line: "2.5", over: stats.pO25 },
+      { line: "3.5", over: stats.pO35 },
+      { line: "4.5", over: stats.pO45 },
+    ];
+    const rows = lines.map(({ line, over }) => {
+      const under = 1 - over;
+      const overTop = over >= under;
+      return `
+        <div class="bp-odd-btn ${overTop ? "fav" : ""}">
+          <span class="bp-odd-label">Over ${line}</span>
+          <span class="bp-odd-val">${overTop ? "🔥 " : ""}${over > 0 ? (1 / over).toFixed(2) : "—"}</span>
+        </div>
+        <div class="bp-odd-btn ${!overTop ? "fav" : ""}">
+          <span class="bp-odd-label">Under ${line}</span>
+          <span class="bp-odd-val">${!overTop ? "🔥 " : ""}${under > 0 ? (1 / under).toFixed(2) : "—"}</span>
+        </div>
+      `;
+    }).join("");
+    ouHtml = `
+      <div class="bp-section">
+        <div class="bp-section-title">∧ Over/Under | Full Time</div>
+        <div class="bp-ou-grid">${rows}</div>
       </div>
-    </div>
-  ` : "";
+    `;
+  }
 
-  const cleanSheetHtml = stats ? renderCleanSheets(p, stats) : "";
-  const correctScoresHtml = stats ? renderCorrectScores(stats) : "";
-  const multiscoresHtml = stats ? renderMultiscores(stats) : "";
+  // ---- Clean sheets ----
+  let cleanSheetHtml = "";
+  if (stats) {
+    let pHomeCS = 0, pAwayCS = 0;
+    const mg = stats.maxGoals;
+    for (let k = 0; k <= mg; k++) {
+      pHomeCS += stats.matrix[k][0] || 0;
+      pAwayCS += stats.matrix[0][k] || 0;
+    }
+    const pHomeCSNo = 1 - pHomeCS;
+    const pAwayCSNo = 1 - pAwayCS;
+    const homeCSYes = pHomeCS >= pHomeCSNo;
+    const awayCSYes = pAwayCS >= pAwayCSNo;
+
+    cleanSheetHtml = `
+      <div class="bp-section">
+        <div class="bp-section-title">∧ Clean Sheet | ${escapeHtml(p.homeTeam)} | Full Time</div>
+        <div class="bp-odds-row two-col">
+          <div class="bp-odd-btn ${homeCSYes ? "fav" : ""}">
+            <span class="bp-odd-label">Yes</span>
+            <span class="bp-odd-val">${homeCSYes ? "🔥 " : ""}${pHomeCS > 0 ? (1 / pHomeCS).toFixed(2) : "—"}</span>
+          </div>
+          <div class="bp-odd-btn ${!homeCSYes ? "fav" : ""}">
+            <span class="bp-odd-label">No</span>
+            <span class="bp-odd-val">${!homeCSYes ? "🔥 " : ""}${pHomeCSNo > 0 ? (1 / pHomeCSNo).toFixed(2) : "—"}</span>
+          </div>
+        </div>
+      </div>
+      <div class="bp-section">
+        <div class="bp-section-title">∧ Clean Sheet | ${escapeHtml(p.awayTeam)} | Full Time</div>
+        <div class="bp-odds-row two-col">
+          <div class="bp-odd-btn ${awayCSYes ? "fav" : ""}">
+            <span class="bp-odd-label">Yes</span>
+            <span class="bp-odd-val">${awayCSYes ? "🔥 " : ""}${pAwayCS > 0 ? (1 / pAwayCS).toFixed(2) : "—"}</span>
+          </div>
+          <div class="bp-odd-btn ${!awayCSYes ? "fav" : ""}">
+            <span class="bp-odd-label">No</span>
+            <span class="bp-odd-val">${!awayCSYes ? "🔥 " : ""}${pAwayCSNo > 0 ? (1 / pAwayCSNo).toFixed(2) : "—"}</span>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  // ---- Correct Score ----
+  let correctScoresHtml = "";
+  if (stats) {
+    const scores = [];
+    const mg = stats.maxGoals;
+    for (let k = 0; k <= mg; k++) {
+      for (let h = 0; h <= mg; h++) {
+        scores.push({ k, h, p: stats.matrix[k][h] });
+      }
+    }
+    scores.sort((a, b) => b.p - a.p);
+    const top = scores.slice(0, 15);
+    const topScore = top[0];
+
+    correctScoresHtml = `
+      <div class="bp-section">
+        <div class="bp-section-title">∧ Correct Score | Full Time</div>
+        <div class="bp-score-grid">
+          ${top.map(s => {
+            const isTop = topScore && s.k === topScore.k && s.h === topScore.h;
+            return `
+              <div class="bp-odd-btn ${isTop ? "fav" : ""}">
+                <span class="bp-odd-label">${isTop ? "🔥 " : ""}${s.k}-${s.h}</span>
+                <span class="bp-odd-val">${s.p > 0 ? (1 / s.p).toFixed(2) : "—"}</span>
+              </div>
+            `;
+          }).join("")}
+        </div>
+      </div>
+    `;
+  }
+
+  // ---- Multiscores ----
+  let multiscoresHtml = "";
+  if (stats) {
+    const groups = [
+      { label: "1-0, 2-0 or 3-0", scores: [[1, 0], [2, 0], [3, 0]] },
+      { label: "0-1, 0-2 or 0-3", scores: [[0, 1], [0, 2], [0, 3]] },
+      { label: "2-1, 3-1 or 4-1", scores: [[2, 1], [3, 1], [4, 1]] },
+      { label: "1-2, 1-3 or 1-4", scores: [[1, 2], [1, 3], [1, 4]] },
+      { label: "1-1, 2-2 or 3-3", scores: [[1, 1], [2, 2], [3, 3]] },
+    ];
+    const withProbs = groups.map(g => {
+      const p = g.scores.reduce((sum, [k, h]) => sum + (stats.matrix[k]?.[h] || 0), 0);
+      return { ...g, p };
+    });
+    const topGroup = withProbs.reduce((a, b) => (a.p >= b.p ? a : b), withProbs[0]);
+
+    multiscoresHtml = `
+      <div class="bp-section">
+        <div class="bp-section-title">∧ Multiscores | Full Time</div>
+        <div class="bp-score-grid">
+          ${withProbs.map(g => {
+            const isTop = topGroup && g.label === topGroup.label;
+            return `
+              <div class="bp-odd-btn ${isTop ? "fav" : ""}">
+                <span class="bp-odd-label">${isTop ? "🔥 " : ""}${g.label}</span>
+                <span class="bp-odd-val">${g.p > 0 ? (1 / g.p).toFixed(2) : "—"}</span>
+              </div>
+            `;
+          }).join("")}
+        </div>
+      </div>
+    `;
+  }
 
   return `
     <div class="bp-match-detail">
@@ -421,112 +564,6 @@ function renderMatchDetailView(fixtureId) {
       ${cleanSheetHtml}
       ${correctScoresHtml}
       ${multiscoresHtml}
-    </div>
-  `;
-}
-
-function renderOverUnderRow(overLabel, underLabel, overProb, underProb) {
-  return `
-    <div class="bp-odd-btn">
-      <span class="bp-odd-label">${overLabel}</span>
-      <span class="bp-odd-val">${overProb > 0 ? (1 / overProb).toFixed(2) : "—"}</span>
-    </div>
-    <div class="bp-odd-btn">
-      <span class="bp-odd-label">${underLabel}</span>
-      <span class="bp-odd-val">${underProb > 0 ? (1 / underProb).toFixed(2) : "—"}</span>
-    </div>
-  `;
-}
-
-function renderCleanSheets(p, stats) {
-  let pHomeCS = 0, pAwayCS = 0;
-  const mg = stats.maxGoals;
-  for (let k = 0; k <= mg; k++) {
-    pHomeCS += stats.matrix[k][0] || 0;
-    pAwayCS += stats.matrix[0][k] || 0;
-  }
-  const pHomeCSNo = 1 - pHomeCS;
-  const pAwayCSNo = 1 - pAwayCS;
-
-  return `
-    <div class="bp-section">
-      <div class="bp-section-title">∧ Clean Sheet | ${escapeHtml(p.homeTeam)} | Full Time</div>
-      <div class="bp-odds-row two-col">
-        <div class="bp-odd-btn">
-          <span class="bp-odd-label">Yes</span>
-          <span class="bp-odd-val">${pHomeCS > 0 ? (1 / pHomeCS).toFixed(2) : "—"}</span>
-        </div>
-        <div class="bp-odd-btn">
-          <span class="bp-odd-label">No</span>
-          <span class="bp-odd-val">${pHomeCSNo > 0 ? (1 / pHomeCSNo).toFixed(2) : "—"}</span>
-        </div>
-      </div>
-    </div>
-    <div class="bp-section">
-      <div class="bp-section-title">∧ Clean Sheet | ${escapeHtml(p.awayTeam)} | Full Time</div>
-      <div class="bp-odds-row two-col">
-        <div class="bp-odd-btn">
-          <span class="bp-odd-label">Yes</span>
-          <span class="bp-odd-val">${pAwayCS > 0 ? (1 / pAwayCS).toFixed(2) : "—"}</span>
-        </div>
-        <div class="bp-odd-btn">
-          <span class="bp-odd-label">No</span>
-          <span class="bp-odd-val">${pAwayCSNo > 0 ? (1 / pAwayCSNo).toFixed(2) : "—"}</span>
-        </div>
-      </div>
-    </div>
-  `;
-}
-
-function renderCorrectScores(stats) {
-  const scores = [];
-  const mg = stats.maxGoals;
-  for (let k = 0; k <= mg; k++) {
-    for (let h = 0; h <= mg; h++) {
-      scores.push({ k, h, p: stats.matrix[k][h] });
-    }
-  }
-  scores.sort((a, b) => b.p - a.p);
-  const top = scores.slice(0, 15);
-
-  return `
-    <div class="bp-section">
-      <div class="bp-section-title">∧ Correct Score | Full Time</div>
-      <div class="bp-score-grid">
-        ${top.map(s => `
-          <div class="bp-odd-btn">
-            <span class="bp-odd-label">${s.k}-${s.h}</span>
-            <span class="bp-odd-val">${s.p > 0 ? (1 / s.p).toFixed(2) : "—"}</span>
-          </div>
-        `).join("")}
-      </div>
-    </div>
-  `;
-}
-
-function renderMultiscores(stats) {
-  const groups = [
-    { label: "1-0, 2-0 or 3-0", scores: [[1, 0], [2, 0], [3, 0]] },
-    { label: "0-1, 0-2 or 0-3", scores: [[0, 1], [0, 2], [0, 3]] },
-    { label: "2-1, 3-1 or 4-1", scores: [[2, 1], [3, 1], [4, 1]] },
-    { label: "1-2, 1-3 or 1-4", scores: [[1, 2], [1, 3], [1, 4]] },
-    { label: "1-1, 2-2 or 3-3", scores: [[1, 1], [2, 2], [3, 3]] },
-  ];
-
-  return `
-    <div class="bp-section">
-      <div class="bp-section-title">∧ Multiscores | Full Time</div>
-      <div class="bp-score-grid">
-        ${groups.map(g => {
-          const p = g.scores.reduce((sum, [k, h]) => sum + (stats.matrix[k]?.[h] || 0), 0);
-          return `
-            <div class="bp-odd-btn">
-              <span class="bp-odd-label">${g.label}</span>
-              <span class="bp-odd-val">${p > 0 ? (1 / p).toFixed(2) : "—"}</span>
-            </div>
-          `;
-        }).join("")}
-      </div>
     </div>
   `;
 }
