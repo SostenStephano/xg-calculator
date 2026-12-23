@@ -13,10 +13,9 @@ let allPredictions = [];
 let allResults = [];
 let oddsByFixture = {};
 let activeLeague = null;
-let activeTab = "next"; // last | current | next
+let activeTab = "next";
 let activeFixtureId = null;
 
-// ---------- Helpers ----------
 function escapeHtml(s) {
   return String(s == null ? "" : s)
     .replace(/&/g, "&amp;").replace(/</g, "&lt;")
@@ -44,13 +43,11 @@ function oddsTo1x2Display(odds) {
   };
 }
 
-// Compute gameweek buckets from kickoff dates
 function bucketByGameweek(matches) {
   const now = Date.now();
   const sorted = [...matches].sort((a, b) => toDate(a.kickoff) - toDate(b.kickoff));
   if (sorted.length === 0) return { last: [], current: [], next: [] };
 
-  // Use a rolling 7-day window for "current gameweek"
   const currentStart = now - 3.5 * 24 * 3600 * 1000;
   const currentEnd = now + 3.5 * 24 * 3600 * 1000;
 
@@ -67,7 +64,6 @@ function bucketByGameweek(matches) {
   return { last: last.slice(-40), current, next };
 }
 
-// ---------- Data subscriptions ----------
 export function initBetPawaView() {
   subscribePredictions(preds => {
     allPredictions = preds;
@@ -83,12 +79,10 @@ export function initBetPawaView() {
   });
 }
 
-// ---------- Main View Renderer ----------
 function renderBetPawaView() {
   const container = document.getElementById("bpView");
   if (!container) return;
 
-  // Route based on state
   if (activeFixtureId) {
     container.innerHTML = renderMatchDetailView(activeFixtureId);
     attachMatchDetailEvents();
@@ -103,7 +97,6 @@ function renderBetPawaView() {
   attachHomeViewEvents();
 }
 
-// ---------- HOME VIEW (league pills + all matches) ----------
 function renderHomeView() {
   const leagues = groupByLeague(allPredictions);
   const leagueList = Object.values(leagues).sort((a, b) => b.matches.length - a.matches.length);
@@ -154,7 +147,6 @@ function attachHomeViewEvents() {
   });
 }
 
-// ---------- LEAGUE VIEW (3 tabs: last / current / next) ----------
 function renderLeagueView(leagueName) {
   const leagueMatches = allPredictions.filter(p => p.leagueName === leagueName);
   const buckets = bucketByGameweek(leagueMatches);
@@ -162,7 +154,6 @@ function renderLeagueView(leagueName) {
   const tab = activeTab;
   let list = buckets[tab] || [];
 
-  // For "last", also try to pull results if predictions don't have completed matches
   if (tab === "last" && list.length === 0) {
     const resForLeague = allResults.filter(r => r.leagueName === leagueName);
     list = resForLeague.map(r => ({
@@ -221,7 +212,6 @@ function attachLeagueViewEvents() {
   });
 }
 
-// ---------- MATCH CARD (shared) ----------
 function renderMatchCard(p) {
   const kickoff = toDate(p.kickoff);
   const day = kickoff.toLocaleDateString("en-GB", { weekday: "short" });
@@ -233,8 +223,6 @@ function renderMatchCard(p) {
 
   let oddsHtml = "";
   if (o) {
-    // Determine favourite for fire badge
-    const maxOdd = Math.max(odds.odds.home, odds.odds.draw, odds.odds.away);
     const minOdd = Math.min(odds.odds.home, odds.odds.draw, odds.odds.away);
     const favIsHome = odds.odds.home === minOdd;
     const favIsAway = odds.odds.away === minOdd;
@@ -256,7 +244,6 @@ function renderMatchCard(p) {
       </div>
     `;
   } else {
-    // No odds yet — show model 1X2 probabilities as fallback
     oddsHtml = `
       <div class="bp-odds-row">
         <div class="bp-odd-btn">
@@ -305,7 +292,6 @@ function renderResultCard(r) {
   `;
 }
 
-// ---------- MATCH DETAIL VIEW ----------
 function renderMatchDetailView(fixtureId) {
   const p = allPredictions.find(x => x.id === fixtureId);
   if (!p) return '<div class="empty-msg">Match not found</div>';
@@ -314,11 +300,10 @@ function renderMatchDetailView(fixtureId) {
   const odds = oddsByFixture[p.id];
   const stats = isValidXg(p) ? computeStats(p.xgHome, p.xgAway) : null;
 
-  // Derive market odds or model probabilities
   const marketProbs = odds?.impliedProbs || {
-    home: stats?.pH || p.probHome,
-    draw: stats?.pD || p.probDraw,
-    away: stats?.pA || p.probAway,
+    home: stats?.pH || p.probHome || 0,
+    draw: stats?.pD || p.probDraw || 0,
+    away: stats?.pA || p.probAway || 0,
   };
 
   const homeProb = marketProbs.home || 0;
@@ -341,7 +326,6 @@ function renderMatchDetailView(fixtureId) {
     </div>
   `;
 
-  // 1X2 section
   const o = odds?.odds;
   const odds1x2Html = `
     <div class="bp-section">
@@ -363,7 +347,6 @@ function renderMatchDetailView(fixtureId) {
     </div>
   `;
 
-  // Double Chance
   const dcHtml = stats ? `
     <div class="bp-section">
       <div class="bp-section-title">∧ Double Chance | Full Time</div>
@@ -384,7 +367,6 @@ function renderMatchDetailView(fixtureId) {
     </div>
   ` : "";
 
-  // BTTS
   const bttsHtml = stats ? `
     <div class="bp-section">
       <div class="bp-section-title">∧ Both Teams To Score | Full Time</div>
@@ -401,27 +383,21 @@ function renderMatchDetailView(fixtureId) {
     </div>
   ` : "";
 
-  // Over / Under (full time)
   const ouHtml = stats ? `
     <div class="bp-section">
       <div class="bp-section-title">∧ Over/Under | Full Time</div>
       <div class="bp-ou-grid">
-        ${renderOverUnderRow("Over 0.5", "Under 0.5", stats.pO15 ? 1 - stats.pO15 : 0, stats.pO15)}
-        ${renderOverUnderRow("Over 1.5", "Under 1.5", stats.pO25 ? 1 - stats.pO25 : 0, stats.pO15)}
-        ${renderOverUnderRow("Over 2.5", "Under 2.5", 1 - stats.pO25, stats.pO25)}
-        ${renderOverUnderRow("Over 3.5", "Under 3.5", 1 - stats.pO35, stats.pO35)}
-        ${renderOverUnderRow("Over 4.5", "Under 4.5", 1 - stats.pO45, stats.pO45)}
+        ${renderOverUnderRow("Over 0.5", "Under 0.5", 1 - (stats.pO15 ? 1 - stats.pO15 : 0), 1 - stats.pO15)}
+        ${renderOverUnderRow("Over 1.5", "Under 1.5", stats.pO15, 1 - stats.pO15)}
+        ${renderOverUnderRow("Over 2.5", "Under 2.5", stats.pO25, 1 - stats.pO25)}
+        ${renderOverUnderRow("Over 3.5", "Under 3.5", stats.pO35, 1 - stats.pO35)}
+        ${renderOverUnderRow("Over 4.5", "Under 4.5", stats.pO45, 1 - stats.pO45)}
       </div>
     </div>
   ` : "";
 
-  // Clean Sheets
   const cleanSheetHtml = stats ? renderCleanSheets(p, stats) : "";
-
-  // Correct Scores
   const correctScoresHtml = stats ? renderCorrectScores(stats) : "";
-
-  // Multiscores
   const multiscoresHtml = stats ? renderMultiscores(stats) : "";
 
   return `
@@ -438,7 +414,6 @@ function renderMatchDetailView(fixtureId) {
       </div>
 
       ${winBarHtml}
-
       ${odds1x2Html}
       ${dcHtml}
       ${bttsHtml}
@@ -464,7 +439,6 @@ function renderOverUnderRow(overLabel, underLabel, overProb, underProb) {
 }
 
 function renderCleanSheets(p, stats) {
-  // Clean sheet probabilities from score matrix
   let pHomeCS = 0, pAwayCS = 0;
   const mg = stats.maxGoals;
   for (let k = 0; k <= mg; k++) {
@@ -531,7 +505,6 @@ function renderCorrectScores(stats) {
 }
 
 function renderMultiscores(stats) {
-  // Multiscores groups
   const groups = [
     { label: "1-0, 2-0 or 3-0", scores: [[1, 0], [2, 0], [3, 0]] },
     { label: "0-1, 0-2 or 0-3", scores: [[0, 1], [0, 2], [0, 3]] },
@@ -566,7 +539,6 @@ function attachMatchDetailEvents() {
   });
 }
 
-// ---------- League grouping ----------
 function groupByLeague(predictions) {
   const groups = {};
   for (const p of predictions) {
@@ -579,9 +551,14 @@ function groupByLeague(predictions) {
   return groups;
 }
 
-// Auto-init when DOM ready
+function boot() {
+  initBetPawaView();
+}
+
 if (typeof document !== "undefined") {
-  document.addEventListener("DOMContentLoaded", () => {
-    initBetPawaView();
-  });
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", boot);
+  } else {
+    boot();
+  }
 }
