@@ -20,7 +20,7 @@ function startPredictionsListener() {
   const q = query(
     collection(db, "predictions"),
     orderBy("kickoff", "asc"),
-    limit(250)
+    limit(2000)
   );
 
   onSnapshot(q, snap => {

@@ -1,10 +1,8 @@
 // ============================================================
 // SofaScore sync — free, no API key
-// Covers 18 leagues + UEFA cups + Brazil, MLS, Saudi.
-// Writes:
-//   /syncMatches/{ss_<eventId>}   — fixtures + results + per-match xG
-//   /teamXg/{ss_<teamId>}         — rolling team xG (5, 10, season) + goals
-// Uses 2.5s delay + 20-minute disk cache to be polite.
+// Covers 38 leagues + UEFA cups worldwide.
+// Writes /syncMatches (fixtures/results/xG) and /teamXg (rolling xG)
+// Rate limited: 2.5s delay + 20-min disk cache
 // ============================================================
 
 const admin = require("firebase-admin");
@@ -25,26 +23,56 @@ if (!admin.apps.length) admin.initializeApp({ credential: admin.credential.cert(
 const db = admin.firestore();
 const Timestamp = admin.firestore.Timestamp;
 
-// SofaScore unique-tournament IDs
+// SofaScore unique-tournament IDs — 38 leagues/cups
 const TOURNAMENTS = [
-  { id: 17, code: "PL",   name: "Premier League" },
-  { id: 18, code: "ELC",  name: "Championship" },
-  { id: 8,  code: "PD",   name: "La Liga" },
-  { id: 54, code: "PD2",  name: "Segunda División" },
-  { id: 23, code: "SA",   name: "Serie A" },
-  { id: 53, code: "SA2",  name: "Serie B" },
-  { id: 35, code: "BL1",  name: "Bundesliga" },
-  { id: 44, code: "BL2",  name: "2. Bundesliga" },
-  { id: 34, code: "FL1",  name: "Ligue 1" },
-  { id: 182, code: "FL2", name: "Ligue 2" },
-  { id: 37, code: "DED",  name: "Eredivisie" },
-  { id: 238, code: "PPL", name: "Primeira Liga" },
-  { id: 7,  code: "CL",   name: "Champions League" },
-  { id: 679, code: "EL",  name: "Europa League" },
-  { id: 17015, code: "UECL", name: "Conference League" },
-  { id: 325, code: "BSA", name: "Brasileirão Série A" },
-  { id: 242, code: "MLS", name: "MLS" },
-  { id: 955, code: "SLL", name: "Saudi Pro League" }
+  // ---- Top 5 leagues ----
+  { id: 17,  code: "PL",   name: "Premier League" },
+  { id: 8,   code: "PD",   name: "La Liga" },
+  { id: 23,  code: "SA",   name: "Serie A" },
+  { id: 35,  code: "BL1",  name: "Bundesliga" },
+  { id: 34,  code: "FL1",  name: "Ligue 1" },
+
+  // ---- Second tiers ----
+  { id: 18,  code: "ELC",  name: "Championship" },
+  { id: 54,  code: "PD2",  name: "Segunda División" },
+  { id: 53,  code: "SA2",  name: "Serie B" },
+  { id: 44,  code: "BL2",  name: "2. Bundesliga" },
+  { id: 182, code: "FL2",  name: "Ligue 2" },
+
+  // ---- Other European ----
+  { id: 37,  code: "DED",  name: "Eredivisie" },
+  { id: 238, code: "PPL",  name: "Primeira Liga" },
+  { id: 38,  code: "BPL",  name: "Jupiler Pro League" },
+  { id: 52,  code: "TSL",  name: "Süper Lig" },
+  { id: 36,  code: "SPFL", name: "Scottish Premiership" },
+  { id: 45,  code: "AUT",  name: "Austrian Bundesliga" },
+  { id: 215, code: "SSL",  name: "Swiss Super League" },
+  { id: 46,  code: "SLD",  name: "Superliga" },
+  { id: 20,  code: "NOR",  name: "Eliteserien" },
+  { id: 67,  code: "SWE",  name: "Allsvenskan" },
+  { id: 202, code: "POL",  name: "Ekstraklasa" },
+  { id: 211, code: "CZE",  name: "Czech First League" },
+  { id: 170, code: "GRE",  name: "Greek Super League" },
+  { id: 152, code: "ROM",  name: "SuperLiga" },
+  { id: 203, code: "RUS",  name: "Russian Premier League" },
+  { id: 218, code: "UKR",  name: "Ukrainian Premier League" },
+
+  // ---- Americas ----
+  { id: 325, code: "BSA",  name: "Brasileirão Série A" },
+  { id: 390, code: "BSB",  name: "Brasileirão Série B" },
+  { id: 112, code: "ARG",  name: "Liga Profesional" },
+  { id: 242, code: "MLS",  name: "MLS" },
+  { id: 352, code: "LIGAMX", name: "Liga MX" },
+
+  // ---- Asia ----
+  { id: 101, code: "J1",   name: "J1 League" },
+  { id: 410, code: "K1",   name: "K League 1" },
+  { id: 955, code: "SLL",  name: "Saudi Pro League" },
+
+  // ---- UEFA Cups ----
+  { id: 7,     code: "CL",   name: "Champions League" },
+  { id: 679,   code: "EL",   name: "Europa League" },
+  { id: 17015, code: "UECL", name: "Conference League" }
 ];
 
 async function politeGet(url, cacheKey) {
@@ -140,6 +168,7 @@ function normalizeEvent(ev, tournament) {
 
 async function main() {
   console.log("SofaScore sync started at", new Date().toISOString());
+  console.log(`Leagues configured: ${TOURNAMENTS.length}`);
   let totalMatches = 0, totalXg = 0, totalTeams = 0;
 
   for (const t of TOURNAMENTS) {
@@ -155,7 +184,7 @@ async function main() {
 
       const allEvents = [...lastEvents, ...nextEvents].map(ev => normalizeEvent(ev, t)).filter(Boolean);
 
-      // ---- Write matches to /syncMatches ----
+      // Write matches
       const ops = allEvents.map(m => ({
         type: "set",
         ref: db.collection("syncMatches").doc(m.fixtureId),
@@ -169,12 +198,13 @@ async function main() {
       }
       totalMatches += allEvents.length;
 
-      // ---- Fetch per-match xG for finished matches ----
+      // Fetch xG for finished matches
       const finished = allEvents.filter(m => m.status === "FINISHED");
       const xgOps = [];
       const teamAgg = {};
 
-      for (const m of finished) {
+      // Cap xG fetch per league to save time & quota (10 matches max)
+      for (const m of finished.slice(-10)) {
         const s = await fetchEventStats(m.ssEventId);
         if (!s) continue;
         const xgStat = s["Expected goals"];
@@ -185,15 +215,10 @@ async function main() {
         xgOps.push({
           type: "set",
           ref: db.collection("syncMatches").doc(m.fixtureId),
-          data: {
-            xgHome: xgH,
-            xgAway: xgA,
-            xgFetchedAt: Timestamp.now()
-          }
+          data: { xgHome: xgH, xgAway: xgA, xgFetchedAt: Timestamp.now() }
         });
         totalXg++;
 
-        // Aggregate per-team xG
         const hId = m.homeTeamId, aId = m.awayTeamId;
         if (hId && aId) {
           teamAgg[hId] = teamAgg[hId] || {
@@ -215,7 +240,6 @@ async function main() {
         }
       }
 
-      // Write xG updates to syncMatches
       for (let i = 0; i < xgOps.length; i += 400) {
         const chunk = xgOps.slice(i, i + 400);
         const b = db.batch();
@@ -223,10 +247,10 @@ async function main() {
         await b.commit();
       }
 
-      // ---- Write team aggregates to /teamXg ----
+      // Team aggregates
       const teamOps = [];
       for (const [teamId, agg] of Object.entries(teamAgg)) {
-        if (agg.matches < 3) continue;
+        if (agg.matches < 2) continue;   // relaxed from 3 → 2 for early-season teams
         agg.recent.sort((a, b) => new Date(b.d) - new Date(a.d));
         const r5 = agg.recent.slice(0, 5);
         const r10 = agg.recent.slice(0, 10);
@@ -236,17 +260,13 @@ async function main() {
           type: "set",
           ref: db.collection("teamXg").doc(`ss_${teamId}`),
           data: {
-            teamId: `ss_${teamId}`,
-            ssTeamId: teamId,
+            teamId: `ss_${teamId}`, ssTeamId: teamId,
             teamName: agg.name,
-            leagueCode: agg.leagueCode,
-            leagueName: agg.leagueName,
+            leagueCode: agg.leagueCode, leagueName: agg.leagueName,
             seasonId: agg.seasonId,
             matches: agg.matches,
-            xgFor: agg.xgFor / agg.matches,
-            xgAgainst: agg.xgAgainst / agg.matches,
-            goalsFor: agg.goalsFor / agg.matches,
-            goalsAgainst: agg.goalsAgainst / agg.matches,
+            xgFor: agg.xgFor / agg.matches, xgAgainst: agg.xgAgainst / agg.matches,
+            goalsFor: agg.goalsFor / agg.matches, goalsAgainst: agg.goalsAgainst / agg.matches,
             rolling5: { xgFor: mean(r5, "xgF"), xgAgainst: mean(r5, "xgA") },
             rolling10: { xgFor: mean(r10, "xgF"), xgAgainst: mean(r10, "xgA") },
             source: "sofascore",
@@ -263,13 +283,12 @@ async function main() {
       }
 
       console.log(`   xG recorded: ${xgOps.length} matches · teams: ${teamOps.length}`);
-
     } catch (e) {
       console.error(`   ${t.name} failed: ${e.message}`);
     }
   }
 
-  console.log(`\n✅ SofaScore sync: ${totalMatches} matches · ${totalXg} xG · ${totalTeams} teams`);
+  console.log(`\n✅ SofaScore sync: ${totalMatches} matches · ${totalXg} xG · ${totalTeams} teams across ${TOURNAMENTS.length} leagues`);
   process.exit(0);
 }
 

@@ -1,11 +1,9 @@
 // ============================================================
 // Daily Football Data Sync (CommonJS)
-// - Fetches fixtures/results from football-data.org
-// - Walk-forward grades all finished matches across all markets
-// - Uses SofaScore xG ratings (via /teamXg + /leagueXgBaseline)
-//   when available for upcoming predictions; falls back to
-//   goals-only Poisson otherwise
-// - Quota-safe: skips already-graded, caps per run
+// - football-data.org for grading + predictions
+// - SofaScore xG model via /teamXg + /leagueXgBaseline when available
+// - Walk-forward grades all finished matches (all markets)
+// - Quota-safe: skips graded, caps per run
 // ============================================================
 
 const admin = require("firebase-admin");
@@ -15,31 +13,43 @@ const FD_TOKEN = process.env.FOOTBALL_DATA_TOKEN;
 const FD_BASE = "https://api.football-data.org/v4";
 const SA_JSON = process.env.FIREBASE_SERVICE_ACCOUNT;
 
+// Extended league list — football-data.org will skip codes it doesn't have on free tier
 const LEAGUES = [
+  // Top 5
   { code: "PL",  id: 1,  name: "Premier League" },
   { code: "PD",  id: 2,  name: "La Liga" },
   { code: "SA",  id: 3,  name: "Serie A" },
   { code: "BL1", id: 4,  name: "Bundesliga" },
   { code: "FL1", id: 5,  name: "Ligue 1" },
+  // Other European
   { code: "DED", id: 6,  name: "Eredivisie" },
   { code: "PPL", id: 7,  name: "Primeira Liga" },
-  { code: "BSA", id: 8,  name: "Brasileirão Série A" },
   { code: "ELC", id: 9,  name: "Championship" },
+  { code: "BSA", id: 8,  name: "Brasileirão Série A" },
+  // UEFA cups
   { code: "CL",  id: 10, name: "UEFA Champions League" },
+  // Internationals
   { code: "EC",  id: 11, name: "European Championship" },
-  { code: "WC",  id: 12, name: "FIFA World Cup" }
+  { code: "WC",  id: 12, name: "FIFA World Cup" },
+  // Additional leagues football-data.org may support with paid tier
+  { code: "PPL", id: 13, name: "Primeira Liga" },
+  { code: "BPL", id: 14, name: "Jupiler Pro League" },
+  { code: "TSL", id: 15, name: "Süper Lig" },
+  { code: "SPFL", id: 16, name: "Scottish Premiership" },
+  { code: "AUT", id: 17, name: "Austrian Bundesliga" },
+  { code: "SSL", id: 18, name: "Swiss Super League" },
+  { code: "LIGAMX", id: 19, name: "Liga MX" },
+  { code: "MLS", id: 20, name: "MLS" }
 ];
 
 const RHO = -0.13;
 const MAX_GOALS = 9;
-const API_DELAY_MS = 2000;
+const API_DELAY_MS = 1500;
 const BATCH_SIZE = 400;
-const MIN_TRAIN_MATCHES = 15;
 const PREV_SEASON_WEIGHT = 0.3;
 const DRAW_THRESHOLD = 0.15;
-
 const MAX_GRADES_PER_LEAGUE = 250;
-const MAX_LEAGUES_PER_RUN = 6;
+const MAX_LEAGUES_PER_RUN = 15;   // raised — 38 leagues in SofaScore + 20 in football-data
 
 if (!FD_TOKEN) { console.error("Missing FOOTBALL_DATA_TOKEN"); process.exit(1); }
 if (!SA_JSON) { console.error("Missing FIREBASE_SERVICE_ACCOUNT"); process.exit(1); }
@@ -52,16 +62,11 @@ if (!admin.apps.length) admin.initializeApp({ credential: admin.credential.cert(
 const db = admin.firestore();
 const Timestamp = admin.firestore.Timestamp;
 
-// ============================================================
-// HELPERS
-// ============================================================
+// ---------- HELPERS ----------
 async function fd(path, params = {}) {
   const qs = new URLSearchParams(params).toString();
   const url = `${FD_BASE}${path}${qs ? "?" + qs : ""}`;
-  const res = await axios.get(url, {
-    headers: { "X-Auth-Token": FD_TOKEN },
-    timeout: 20000
-  });
+  const res = await axios.get(url, { headers: { "X-Auth-Token": FD_TOKEN }, timeout: 20000 });
   return res.data;
 }
 
@@ -76,13 +81,9 @@ async function getCompetitionMatches(code, season) {
     try {
       const data = await fd(`/competitions/${code}/matches`, { season: s });
       const matches = (data.matches || []).map(m => ({
-        fixtureId: m.id,
-        home: m.homeTeam?.name,
-        away: m.awayTeam?.name,
-        homeGoals: m.score?.fullTime?.home,
-        awayGoals: m.score?.fullTime?.away,
-        status: m.status,
-        utcDate: m.utcDate
+        fixtureId: m.id, home: m.homeTeam?.name, away: m.awayTeam?.name,
+        homeGoals: m.score?.fullTime?.home, awayGoals: m.score?.fullTime?.away,
+        status: m.status, utcDate: m.utcDate
       })).filter(m => m.home && m.away);
       if (matches.length > 5) return { matches, season: s };
     } catch (_) {}
@@ -90,9 +91,7 @@ async function getCompetitionMatches(code, season) {
   return { matches: [], season };
 }
 
-// ============================================================
-// MATH — Poisson / Dixon-Coles
-// ============================================================
+// MATH ----------
 function logFactorial(k) { let s = 0; for (let i = 2; i <= k; i++) s += Math.log(i); return s; }
 function poissonPmf(k, l) { if (l <= 0) return k === 0 ? 1 : 0; return Math.exp(-l + k * Math.log(l) - logFactorial(k)); }
 function dixonColesTau(k, h, xh, xa, rho) {
@@ -119,13 +118,11 @@ function buildScoreMatrix(xh, xa, mg, dc, rho) {
 }
 function outcomesFromMatrix(m, mg) {
   let pH = 0, pD = 0, pA = 0, pBTTS = 0, pO25 = 0;
-  for (let k = 0; k <= mg; k++) {
-    for (let h = 0; h <= mg; h++) {
-      const p = m[k][h];
-      if (k > h) pH += p; else if (k === h) pD += p; else pA += p;
-      if (k > 0 && h > 0) pBTTS += p;
-      if (k + h > 2.5) pO25 += p;
-    }
+  for (let k = 0; k <= mg; k++) for (let h = 0; h <= mg; h++) {
+    const p = m[k][h];
+    if (k > h) pH += p; else if (k === h) pD += p; else pA += p;
+    if (k > 0 && h > 0) pBTTS += p;
+    if (k + h > 2.5) pO25 += p;
   }
   return { pH, pD, pA, pBTTS, pO25 };
 }
@@ -142,16 +139,13 @@ function getNextMatchday(scheduled) {
   const picked = [];
   for (const m of sorted) {
     if (seenTeams.has(m.home) || seenTeams.has(m.away)) continue;
-    seenTeams.add(m.home);
-    seenTeams.add(m.away);
+    seenTeams.add(m.home); seenTeams.add(m.away);
     picked.push(m);
   }
   return picked;
 }
 
-// ============================================================
-// GOALS-ONLY MODEL FIT (fallback)
-// ============================================================
+// ---------- GOALS-ONLY FIT ----------
 function fitFromMatches(matches, opts = {}) {
   if (matches.length < 10) return null;
   const sorted = [...matches].sort((a, b) => new Date(a.utcDate) - new Date(b.utcDate));
@@ -171,8 +165,7 @@ function fitFromMatches(matches, opts = {}) {
   if (wSum <= 0) return null;
   const avgH = wHome / wSum, avgA = wAway / wSum;
   const sl = x => Math.log(Math.max(x, 1e-9));
-  const mu = sl(avgA);
-  const muHome = sl(avgH) - sl(avgA);
+  const mu = sl(avgA), muHome = sl(avgH) - sl(avgA);
   const ts = {};
   for (let i = 0; i < n; i++) {
     const m = sorted[i], w = weights[i];
@@ -188,11 +181,7 @@ function fitFromMatches(matches, opts = {}) {
     if (s.w <= 0) continue;
     const shrink = 4;
     const sh = s.w / (s.w + shrink);
-    teams[nm] = {
-      att: sh * (sl(s.fW / s.w) - mu),
-      def: sh * (sl(s.aW / s.w) - mu),
-      matches: Math.round(s.w)
-    };
+    teams[nm] = { att: sh * (sl(s.fW / s.w) - mu), def: sh * (sl(s.aW / s.w) - mu), matches: Math.round(s.w) };
   }
   return { mu, muHome, teams, matchesUsed: n };
 }
@@ -206,18 +195,14 @@ function predictOutcome(model, home, away) {
   const o = outcomesFromMatrix(matrix, MAX_GOALS);
   const top = topScorelines(matrix, MAX_GOALS, 1)[0];
   return {
-    xgHome, xgAway,
-    pH: o.pH, pD: o.pD, pA: o.pA,
+    xgHome, xgAway, pH: o.pH, pD: o.pD, pA: o.pA,
     pBTTS: o.pBTTS, pO25: o.pO25,
-    topScoreline: `${top.k}-${top.h}`,
-    topScorelineProb: top.p,
+    topScoreline: `${top.k}-${top.h}`, topScorelineProb: top.p,
     modelSource: "goals-poisson"
   };
 }
 
-// ============================================================
-// SOFASCORE xG BRIDGE — loads /teamXg + /leagueXgBaseline
-// ============================================================
+// ---------- SOFASCORE xG BRIDGE ----------
 function normalizeTeamName(name) {
   return String(name || "")
     .toLowerCase()
@@ -234,11 +219,9 @@ async function loadTeamXgContext() {
     const key = normalizeTeamName(t.teamName);
     if (key) byNormName[key] = t;
   });
-
   const baseSnap = await db.collection("leagueXgBaseline").get();
   const baselineByCode = {};
   baseSnap.forEach(d => { baselineByCode[d.id] = d.data(); });
-
   return { byNormName, baselineByCode };
 }
 
@@ -247,10 +230,7 @@ function xgAttackDefense(team, baseline) {
   const shrink = Math.min(team.matches, 10) / 10;
   const att = (team.xgFor / baseline.avgXgFor) - 1;
   const def = (team.xgAgainst / baseline.avgXgAgainst) - 1;
-  return {
-    att: 1 + att * shrink,
-    def: 1 + def * shrink
-  };
+  return { att: 1 + att * shrink, def: 1 + def * shrink };
 }
 
 function predictOutcomeWithXg(homeName, awayName, xgCtx) {
@@ -284,24 +264,19 @@ function predictOutcomeWithXg(homeName, awayName, xgCtx) {
   const top = topScorelines(matrix, MAX_GOALS, 1)[0];
 
   return {
-    xgHome, xgAway,
-    pH: o.pH, pD: o.pD, pA: o.pA,
+    xgHome, xgAway, pH: o.pH, pD: o.pD, pA: o.pA,
     pBTTS: o.pBTTS, pO25: o.pO25,
-    topScoreline: `${top.k}-${top.h}`,
-    topScorelineProb: top.p,
+    topScoreline: `${top.k}-${top.h}`, topScorelineProb: top.p,
     modelSource: "sofascore-xg"
   };
 }
 
-// ============================================================
-// GRADING
-// ============================================================
+// ---------- GRADING ----------
 function decideOutcome(pred) {
   const top = Math.max(pred.pH, pred.pA);
   if (pred.pD + DRAW_THRESHOLD >= top) return "D";
   return pred.pH >= pred.pA ? "H" : "A";
 }
-
 function outcomeOf(h, a) { return h > a ? "H" : h < a ? "A" : "D"; }
 
 function gradeAllMarkets(pred, actualH, actualA) {
@@ -352,7 +327,7 @@ async function commitChunked(ops) {
       written += chunk.length;
     } catch (e) {
       if (e.message && e.message.includes("RESOURCE_EXHAUSTED")) {
-        console.warn(`⚠️ Firestore quota exceeded after ${written} writes — stopping early.`);
+        console.warn(`⚠️ Firestore quota exceeded after ${written} writes — stopping`);
         return written;
       }
       throw e;
@@ -362,10 +337,7 @@ async function commitChunked(ops) {
 }
 
 async function getExistingGradedIds(leagueCode) {
-  const snap = await db.collection("accuracy")
-    .where("leagueCode", "==", leagueCode)
-    .select()
-    .get();
+  const snap = await db.collection("accuracy").where("leagueCode", "==", leagueCode).select().get();
   const ids = new Set();
   snap.forEach(d => ids.add(d.id));
   return ids;
@@ -374,7 +346,6 @@ async function getExistingGradedIds(leagueCode) {
 async function gradeAllFinishedMatches(league, finishedCurrent, finishedPrev) {
   const existingIds = await getExistingGradedIds(league.code);
   console.log(`   Already graded: ${existingIds.size} matches`);
-
   const sorted = [...finishedCurrent].sort((a, b) => new Date(a.utcDate) - new Date(b.utcDate));
   const ops = [];
   let gradedCount = 0, skippedAlready = 0;
@@ -387,7 +358,6 @@ async function gradeAllFinishedMatches(league, finishedCurrent, finishedPrev) {
 
     const priorCurrent = sorted.slice(0, i);
     if (priorCurrent.length < 5 && finishedPrev.length < 20) continue;
-
     const prevIds = new Set(finishedPrev.map(x => x.fixtureId));
     const trainSet = [...finishedPrev, ...priorCurrent];
     const model = fitFromMatches(trainSet, {
@@ -397,7 +367,6 @@ async function gradeAllFinishedMatches(league, finishedCurrent, finishedPrev) {
 
     const pred = predictOutcome(model, m.home, m.away);
     if (!pred) continue;
-
     const grade = gradeAllMarkets(pred, m.homeGoals, m.awayGoals);
     const docId = String(m.fixtureId);
 
@@ -421,11 +390,8 @@ async function gradeAllFinishedMatches(league, finishedCurrent, finishedPrev) {
           scoreline: `${m.homeGoals}-${m.awayGoals}`
         },
         graded: {
-          outcomeCorrect: grade.outcomeCorrect,
-          scorelineCorrect: grade.scorelineCorrect,
-          dcCorrect: grade.dcCorrect,
-          ouCorrect: grade.ouCorrect,
-          bttsCorrect: grade.bttsCorrect,
+          outcomeCorrect: grade.outcomeCorrect, scorelineCorrect: grade.scorelineCorrect,
+          dcCorrect: grade.dcCorrect, ouCorrect: grade.ouCorrect, bttsCorrect: grade.bttsCorrect,
           brierScore: grade.brier, logLoss: grade.logLoss,
           predictedOutcome: grade.po, predictedDC: grade.dcPred,
           predictedOU: grade.ouPred, predictedBTTS: grade.bttsPred
@@ -434,7 +400,6 @@ async function gradeAllFinishedMatches(league, finishedCurrent, finishedPrev) {
         syncedAt: Timestamp.now()
       }
     });
-
     ops.push({
       type: "set",
       ref: db.collection("results").doc(String(m.fixtureId)),
@@ -445,42 +410,35 @@ async function gradeAllFinishedMatches(league, finishedCurrent, finishedPrev) {
         leagueId: league.id, leagueCode: league.code, leagueName: league.name,
         kickoff: Timestamp.fromDate(new Date(m.utcDate)),
         status: m.status,
-        predictedScore: pred.topScoreline,
-        predictedScoreProb: pred.topScorelineProb,
+        predictedScore: pred.topScoreline, predictedScoreProb: pred.topScorelineProb,
         predictedHomeProb: pred.pH, predictedDrawProb: pred.pD, predictedAwayProb: pred.pA,
         predictedOutcome: grade.po,
         fetchedAt: Timestamp.now()
       }
     });
-
     gradedCount++;
     if (ops.length >= BATCH_SIZE) {
       const w = await commitChunked(ops.splice(0, ops.length));
       if (w === 0) break;
     }
   }
-
   if (ops.length > 0) await commitChunked(ops);
   console.log(`   Graded ${gradedCount} new (skipped ${skippedAlready} already graded)`);
   return gradedCount;
 }
 
-// ============================================================
-// MAIN
-// ============================================================
+// ---------- MAIN ----------
 async function main() {
   const start = Date.now();
   console.log("sync.js started at", new Date().toISOString());
   const baseSeason = currentSeasonStart();
   console.log(`Base season: ${baseSeason}`);
 
-  // Load SofaScore xG context once
   let xgCtx = { byNormName: {}, baselineByCode: {} };
-  try {
-    xgCtx = await loadTeamXgContext();
-  } catch (e) { console.warn("Could not load teamXg:", e.message); }
+  try { xgCtx = await loadTeamXgContext(); }
+  catch (e) { console.warn("Could not load teamXg:", e.message); }
   const hasXg = Object.keys(xgCtx.byNormName).length > 0;
-  console.log(`SofaScore xG context loaded: ${Object.keys(xgCtx.byNormName).length} teams, ${Object.keys(xgCtx.baselineByCode).length} baselines`);
+  console.log(`SofaScore xG context: ${Object.keys(xgCtx.byNormName).length} teams, ${Object.keys(xgCtx.baselineByCode).length} baselines`);
 
   const modelsByLeague = {};
   const seasonsUsed = {};
@@ -496,7 +454,7 @@ async function main() {
     console.log(`\n═══ ${league.name} (${league.code}) ═══`);
     try {
       const { matches: currentMatches } = await getCompetitionMatches(league.code, baseSeason);
-      if (currentMatches.length === 0) { console.log("   No data"); await sleep(API_DELAY_MS); continue; }
+      if (currentMatches.length === 0) { console.log("   No data (skipping)"); await sleep(API_DELAY_MS); continue; }
 
       const finishedCurrent = currentMatches.filter(m =>
         m.homeGoals != null && m.awayGoals != null && ["FINISHED", "AWARDED"].includes(m.status)
@@ -506,7 +464,6 @@ async function main() {
       );
       console.log(`   ${finishedCurrent.length} finished, ${scheduled.length} upcoming`);
 
-      // Cache previous season
       let finishedPrev = [];
       try {
         const cached = await db.collection("prevSeasonCache").doc(`${league.code}_${baseSeason - 1}`).get();
@@ -527,11 +484,9 @@ async function main() {
         }
       } catch (e) { console.log("   Prev season error:", e.message); }
 
-      // Grade all finished matches (walk-forward)
       const graded = await gradeAllFinishedMatches(league, finishedCurrent, finishedPrev);
       totalGraded += graded;
 
-      // Fit final model (goals-based, still needed for fallback + accuracy grading)
       const prevIds = new Set(finishedPrev.map(m => m.fixtureId));
       const finalModel = fitFromMatches(
         [...finishedPrev, ...finishedCurrent],
@@ -541,7 +496,6 @@ async function main() {
       modelsByLeague[league.code] = finalModel;
       seasonsUsed[league.code] = baseSeason;
 
-      // Upcoming predictions — prefer SofaScore xG model when available
       const upcoming = getNextMatchday(scheduled);
       if (upcoming.length > 0) {
         const ops = [];
@@ -581,7 +535,6 @@ async function main() {
           console.log(`   ${n} upcoming predictions (${usedXg} via SofaScore xG)`);
         }
       }
-
       leaguesProcessed++;
       await sleep(API_DELAY_MS);
     } catch (err) {
@@ -604,24 +557,18 @@ async function main() {
 }
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-
 main().catch(err => { console.error("💥 Fatal:", err); process.exit(1); });
 
-// ============================================================
-// RECOMPUTE ROLLING 30-DAY ACCURACY STATS (all markets)
-// ============================================================
+// ---------- RECOMPUTE STATS ----------
 async function recomputeAccuracyStats() {
   const cutoff = new Date();
   cutoff.setDate(cutoff.getDate() - 30);
   console.log(`📊 Recomputing accuracy stats...`);
-
   const snap = await db.collection("accuracy").get();
   console.log(`   Found ${snap.size} docs in accuracy`);
-
   const cutoffMs = cutoff.getTime();
   const byLeague = {};
-  let total = 0, oc = 0, sc = 0, bs = 0, ll = 0;
-  let dcOk = 0, ouOk = 0, bttsOk = 0;
+  let total = 0, oc = 0, sc = 0, bs = 0, ll = 0, dcOk = 0, ouOk = 0, bttsOk = 0;
 
   snap.forEach(ds => {
     const d = ds.data();

@@ -11,11 +11,12 @@ on:
         default: "fixtures"
         type: choice
         options:
-          - fixtures
+          - fixtures          # football-data.org sync (grades + predictions)
+          - sofascore         # SofaScore fixtures + xG (needs residential IP)
+          - bridge            # league xG baselines
+          - sofascore-predict # generate /predictions for all 38 SofaScore leagues
           - odds
           - cleanup
-          - sofascore
-          - bridge
           - all
 
 jobs:
@@ -56,6 +57,13 @@ jobs:
         env:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
         run: node scripts/sync-bridge.js
+
+      - name: Run SofaScore predictions generator
+        if: |
+          (github.event_name == 'workflow_dispatch' && (github.event.inputs.mode == 'sofascore-predict' || github.event.inputs.mode == 'all'))
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: node scripts/sync-predictions-from-sofascore.js
 
       - name: Run fixture sync (football-data.org)
         if: |
