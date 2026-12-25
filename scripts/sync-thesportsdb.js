@@ -1,9 +1,10 @@
 // ============================================================
 // TheSportsDB sync — key 123
-// - 37 leagues, 1 request per league (season endpoint)
-// - Past + upcoming matches in one fetch
-// - Fits goal-based Poisson, writes /predictions
-// - 2000ms delay → under 30 req/min
+// 1 request per league per run:
+//   - eventsnextleague.php → upcoming matches
+//   - eventspastleague.php → recent finished matches
+// Alternates between the two based on run parity, so we stay
+// under 30 req/min AND accumulate history over multiple runs.
 // ============================================================
 
 const admin = require("firebase-admin");
@@ -12,7 +13,7 @@ const axios = require("axios");
 const SA_JSON = process.env.FIREBASE_SERVICE_ACCOUNT;
 const TSDB_KEY = process.env.THESPORTSDB_KEY || "123";
 const TSDB_BASE = "https://www.thesportsdb.com/api/v1/json";
-const DELAY_MS = 2000;
+const DELAY_MS = 2200;
 const RHO = -0.13;
 const MAX_GOALS = 9;
 const BATCH_SIZE = 400;
@@ -26,7 +27,6 @@ if (!admin.apps.length) admin.initializeApp({ credential: admin.credential.cert(
 const db = admin.firestore();
 const Timestamp = admin.firestore.Timestamp;
 
-// 35+ leagues (verified IDs)
 const LEAGUES = [
   { id: "4328", code: "PL",    name: "Premier League" },
   { id: "4335", code: "PD",    name: "La Liga" },
@@ -152,7 +152,7 @@ function predictFromModel(model, home, away) {
 }
 
 // ============================================================
-// TheSportsDB fetch — SEASON endpoint (1 request per league)
+// TheSportsDB fetch — alternate next / past to stay under 429
 // ============================================================
 async function api(path) {
   const url = `${TSDB_BASE}/${TSDB_KEY}/${path}`;
@@ -160,33 +160,20 @@ async function api(path) {
   return res.data;
 }
 
-// Current season string like "2025-2026"
-function currentSeasonTheSportsDB() {
-  const d = new Date();
-  const y = d.getUTCFullYear();
-  const m = d.getUTCMonth();
-  const start = m >= 6 ? y : y - 1;   // July or later = new season
-  return `${start}-${start + 1}`;
-}
-
 function normalizeEvent(e, league) {
   const home = e.strHomeTeam;
   const away = e.strAwayTeam;
   if (!home || !away) return null;
-
   const hs = e.intHomeScore != null ? parseInt(e.intHomeScore, 10) : null;
   const as = e.intAwayScore != null ? parseInt(e.intAwayScore, 10) : null;
-
   let utcDate;
   if (e.strTimestamp) utcDate = e.strTimestamp.endsWith("Z") ? e.strTimestamp : e.strTimestamp + "Z";
   else if (e.dateEvent) utcDate = `${e.dateEvent}T${e.strTime || "15:00:00"}Z`;
   else utcDate = new Date().toISOString();
-
   const statusStr = String(e.strStatus || "").toLowerCase();
   const isFinished = statusStr.includes("finished") ||
                      statusStr.includes("ft") ||
                      (hs != null && as != null && statusStr !== "not started");
-
   return {
     fixtureId: `tsdb_${e.idEvent}`,
     home, away,
@@ -201,45 +188,65 @@ function normalizeEvent(e, league) {
   };
 }
 
-async function fetchSeasonEvents(league, season) {
+async function fetchNext(league) {
   try {
-    const data = await api(`eventsseason.php?id=${league.id}&s=${season}`);
-    return (data.events || []).map(e => normalizeEvent(e, league)).filter(Boolean);
+    const d = await api(`eventsnextleague.php?id=${league.id}`);
+    return (d.events || []).map(e => normalizeEvent(e, league)).filter(Boolean);
   } catch (e) {
-    console.warn(`   season fetch failed: ${e.message}`);
+    console.warn(`   next: ${e.message}`);
+    return [];
+  }
+}
+
+async function fetchPast(league) {
+  try {
+    const d = await api(`eventspastleague.php?id=${league.id}`);
+    return (d.events || []).map(e => normalizeEvent(e, league)).filter(Boolean);
+  } catch (e) {
+    console.warn(`   past: ${e.message}`);
     return [];
   }
 }
 
 // ============================================================
-// MAIN
+// MAIN — alternate next/past by run parity
 // ============================================================
 async function main() {
   console.log("TheSportsDB sync started at", new Date().toISOString());
   console.log(`Leagues: ${LEAGUES.length}`);
-  const season = currentSeasonTheSportsDB();
-  console.log(`Season: ${season}`);
+
+  // Run parity: on even UTC hours fetch "next", odd hours fetch "past"
+  const hour = new Date().getUTCHours();
+  const mode = (hour % 2 === 0) ? "next" : "past";
+  console.log(`Run mode: ${mode} (hour=${hour})`);
 
   let totalMatches = 0, totalPred = 0, leaguesWithData = 0;
 
   for (const league of LEAGUES) {
     console.log(`\n─── ${league.name} (${league.code}) ───`);
     try {
-      const all = await fetchSeasonEvents(league, season);
-      const finished = all.filter(m => m.status === "FINISHED");
-      const upcoming = all.filter(m => m.status === "SCHEDULED");
+      // Always fetch "next" so predictions are fresh
+      const nextEvents = await fetchNext(league);
+      console.log(`   ${nextEvents.length} upcoming`);
 
-      console.log(`   ${finished.length} finished, ${upcoming.length} upcoming`);
+      // Also fetch "past" — but only every other hour to stay under quota
+      let pastEvents = [];
+      if (mode === "past") {
+        await new Promise(r => setTimeout(r, DELAY_MS));
+        pastEvents = await fetchPast(league);
+        console.log(`   ${pastEvents.length} finished (past)`);
+      }
 
-      if (all.length === 0) {
-        console.log(`   ⚠️ No events (check ID ${league.id} / season ${season})`);
+      const combined = [...pastEvents, ...nextEvents];
+      if (combined.length === 0) {
+        console.log(`   ⚠️ No events (ID ${league.id})`);
         await new Promise(r => setTimeout(r, DELAY_MS));
         continue;
       }
       leaguesWithData++;
 
       // Write matches
-      const matchOps = all.map(m => ({
+      const matchOps = combined.map(m => ({
         type: "set",
         ref: db.collection("syncMatches").doc(m.fixtureId),
         data: { ...m, updatedAt: Timestamp.now() }
@@ -250,44 +257,52 @@ async function main() {
         chunk.forEach(op => b.set(op.ref, op.data, { merge: true }));
         await b.commit();
       }
-      totalMatches += all.length;
+      totalMatches += combined.length;
 
-      // Fit + predict
-      const model = fitFromMatches(finished);
-      if (model && upcoming.length > 0) {
-        const predOps = [];
-        for (const m of upcoming) {
-          const pred = predictFromModel(model, m.home, m.away);
-          if (!pred) continue;
-          if (!Number.isFinite(pred.xgHome) || !Number.isFinite(pred.xgAway)
-              || pred.xgHome <= 0.15 || pred.xgAway <= 0.15
-              || pred.xgHome > 4.5 || pred.xgAway > 4.5) continue;
-          predOps.push({
-            type: "set",
-            ref: db.collection("predictions").doc(m.fixtureId),
-            data: {
-              fixtureId: m.fixtureId,
-              homeTeam: m.home, awayTeam: m.away,
-              leagueId: m.leagueId, leagueCode: m.leagueCode, leagueName: m.leagueName,
-              kickoff: Timestamp.fromDate(new Date(m.utcDate)),
-              xgHome: pred.xgHome, xgAway: pred.xgAway,
-              probHome: pred.pH, probDraw: pred.pD, probAway: pred.pA,
-              topScoreline: pred.topScoreline, topScorelineProb: pred.topScorelineProb,
-              modelSource: "thesportsdb-poisson",
-              generatedAt: Timestamp.now()
-            }
-          });
+      // Fit model on all finished matches stored so far for this league
+      const histSnap = await db.collection("syncMatches")
+        .where("leagueCode", "==", league.code)
+        .where("status", "==", "FINISHED")
+        .get();
+      const hist = histSnap.docs.map(d => d.data());
+
+      if (hist.length >= MIN_MATCHES_FOR_MODEL && nextEvents.length > 0) {
+        const model = fitFromMatches(hist);
+        if (model) {
+          const predOps = [];
+          for (const m of nextEvents) {
+            const pred = predictFromModel(model, m.home, m.away);
+            if (!pred) continue;
+            if (!Number.isFinite(pred.xgHome) || !Number.isFinite(pred.xgAway)
+                || pred.xgHome <= 0.15 || pred.xgAway <= 0.15
+                || pred.xgHome > 4.5 || pred.xgAway > 4.5) continue;
+            predOps.push({
+              type: "set",
+              ref: db.collection("predictions").doc(m.fixtureId),
+              data: {
+                fixtureId: m.fixtureId,
+                homeTeam: m.home, awayTeam: m.away,
+                leagueId: m.leagueId, leagueCode: m.leagueCode, leagueName: m.leagueName,
+                kickoff: Timestamp.fromDate(new Date(m.utcDate)),
+                xgHome: pred.xgHome, xgAway: pred.xgAway,
+                probHome: pred.pH, probDraw: pred.pD, probAway: pred.pA,
+                topScoreline: pred.topScoreline, topScorelineProb: pred.topScorelineProb,
+                modelSource: "thesportsdb-poisson",
+                generatedAt: Timestamp.now()
+              }
+            });
+          }
+          for (let i = 0; i < predOps.length; i += BATCH_SIZE) {
+            const chunk = predOps.slice(i, i + BATCH_SIZE);
+            const b = db.batch();
+            chunk.forEach(op => b.set(op.ref, op.data, { merge: true }));
+            await b.commit();
+          }
+          totalPred += predOps.length;
+          console.log(`   ${predOps.length} predictions (model on ${hist.length} history)`);
         }
-        for (let i = 0; i < predOps.length; i += BATCH_SIZE) {
-          const chunk = predOps.slice(i, i + BATCH_SIZE);
-          const b = db.batch();
-          chunk.forEach(op => b.set(op.ref, op.data, { merge: true }));
-          await b.commit();
-        }
-        totalPred += predOps.length;
-        console.log(`   ${predOps.length} predictions written`);
-      } else if (!model) {
-        console.log(`   Skipping predictions (${finished.length} < ${MIN_MATCHES_FOR_MODEL} finished)`);
+      } else {
+        console.log(`   Skipping predictions (history: ${hist.length}/${MIN_MATCHES_FOR_MODEL})`);
       }
 
       await new Promise(r => setTimeout(r, DELAY_MS));
