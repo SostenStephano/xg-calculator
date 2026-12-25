@@ -1,11 +1,8 @@
 // ============================================================
-// TheSportsDB sync — one league per run
-// - Auto-discovers league IDs from all_leagues.php by name
-// - Caches IDs in /tsdbLeagueIds
-// - Validates event.strLeague matches expected league
-// - Fetches next + past for the single league
-// - Fits Poisson on accumulated history, writes /predictions
-// - Marks league done in /tsdbState → next run picks next
+// TheSportsDB sync — 3 leagues not covered by football-data.org
+// Belgian Pro League (4338), Scottish Premier League (4330),
+// Greek Super League 1 (4336)
+// One league per run → ~45 min for full cycle
 // ============================================================
 
 const admin = require("firebase-admin");
@@ -26,60 +23,12 @@ if (!admin.apps.length) admin.initializeApp({ credential: admin.credential.cert(
 const db = admin.firestore();
 const Timestamp = admin.firestore.Timestamp;
 
-// Leagues to sync from TheSportsDB — matched by name via all_leagues.php.
-// Names are chosen to match what TheSportsDB returns in strLeague.
+// 3 leagues — hardcoded IDs from all_leagues.php
 const TARGET_LEAGUES = [
-  // English
-  { code: "ELC",  name: "English Championship",     frag: "Championship" },
-  { code: "EL1",  name: "English League One",       frag: "League One" },
-  { code: "EL2",  name: "English League Two",       frag: "League Two" },
-  // Spanish
-  { code: "PD2",  name: "Spanish La Liga 2",        frag: "La Liga 2" },
-  // Italian
-  { code: "SA2",  name: "Italian Serie B",          frag: "Serie B" },
-  // German
-  { code: "BL2",  name: "German 2. Bundesliga",     frag: "2. Bundesliga" },
-  { code: "BL3",  name: "German 3. Liga",           frag: "3. Liga" },
-  // French
-  { code: "FL2",  name: "French Ligue 2",           frag: "Ligue 2" },
-  // Dutch / Portuguese / Belgian
-  { code: "DED",  name: "Dutch Eredivisie",         frag: "Eredivisie" },
-  { code: "PPL",  name: "Portuguese Primeira Liga", frag: "Primeira Liga" },
-  { code: "BPL",  name: "Belgian Pro League",       frag: "Belgian" },
-  // British Isles / Northern Europe
-  { code: "SPFL", name: "Scottish Premiership",     frag: "Scottish Premiership" },
-  { code: "AUT",  name: "Austrian Bundesliga",      frag: "Austrian Bundesliga" },
-  { code: "SSL",  name: "Swiss Super League",       frag: "Swiss Super" },
-  { code: "SLD",  name: "Danish Superliga",         frag: "Danish Superliga" },
-  { code: "NOR",  name: "Norwegian Eliteserien",    frag: "Eliteserien" },
-  { code: "SWE",  name: "Swedish Allsvenskan",      frag: "Allsvenskan" },
-  // Central / Eastern Europe
-  { code: "POL",  name: "Polish Ekstraklasa",       frag: "Ekstraklasa" },
-  { code: "CZE",  name: "Czech First League",       frag: "Czech" },
-  { code: "GRE",  name: "Greek Super League",       frag: "Greek Super" },
-  { code: "ROM",  name: "Romanian Liga I",          frag: "Liga I" },
-  { code: "RUS",  name: "Russian Premier League",   frag: "Russian Premier" },
-  { code: "UKR",  name: "Ukrainian Premier League", frag: "Ukrainian Premier" },
-  // Americas
-  { code: "BSA",  name: "Brazilian Serie A",        frag: "Serie A" },  // Brazilian — verify by country
-  { code: "BSB",  name: "Brazilian Serie B",        frag: "Serie B" },  // Brazilian — verify
-  { code: "ARG",  name: "Argentinian Primera",      frag: "Argentinian" },
-  { code: "MLS",  name: "American MLS",             frag: "Major League Soccer" },
-  { code: "LIGAMX", name: "Mexican Liga MX",        frag: "Liga MX" },
-  // Asia
-  { code: "J1",   name: "Japanese J1 League",       frag: "J1 League" },
-  { code: "K1",   name: "Korean K League 1",        frag: "K League 1" },
-  { code: "SLL",  name: "Saudi Pro League",         frag: "Saudi" },
-  // UEFA Cups
-  { code: "CL",   name: "UEFA Champions League",    frag: "Champions League" },
-  { code: "EL",   name: "UEFA Europa League",       frag: "Europa League" },
-  { code: "UECL", name: "UEFA Conference League",   frag: "Conference League" }
+  { code: "BPL",  id: "4338", name: "Belgian Pro League",      frag: "belgian" },
+  { code: "SPFL", id: "4330", name: "Scottish Premier League", frag: "scottish" },
+  { code: "GRE",  id: "4336", name: "Greek Super League 1",    frag: "greek" }
 ];
-
-// Leagues already covered by football-data.org → skip
-const FOOTBALL_DATA_COVERED = new Set([
-  "PL", "PD", "SA", "BL1", "FL1", "DED", "PPL", "BSA", "ELC", "CL"
-]);
 
 // ============================================================
 // MATH
@@ -175,17 +124,14 @@ async function api(path) {
   return res.data;
 }
 
-// Normalize an event — rejects mismatched leagues
 function normalizeEvent(e, league) {
   const home = e.strHomeTeam;
   const away = e.strAwayTeam;
   if (!home || !away) return null;
 
-  // Sanity check: strLeague must include the league fragment
+  // Validate league name — filter out any mis-matched events
   if (e.strLeague && league.frag) {
-    const actual = e.strLeague.toLowerCase();
-    const expected = league.frag.toLowerCase();
-    if (!actual.includes(expected)) return null;
+    if (!e.strLeague.toLowerCase().includes(league.frag)) return null;
   }
 
   const hs = e.intHomeScore != null ? parseInt(e.intHomeScore, 10) : null;
@@ -216,91 +162,28 @@ function normalizeEvent(e, league) {
 }
 
 // ============================================================
-// League ID discovery — cache in /tsdbLeagueIds
-// ============================================================
-async function getAllLeaguesFromApi() {
-  const data = await api("all_leagues.php");
-  return data.leagues || [];
-}
-
-async function discoverLeagueId(spec, allLeagues) {
-  // First check cache
-  const cached = await db.collection("tsdbLeagueIds").doc(spec.code).get();
-  if (cached.exists && cached.data().id) {
-    return { id: cached.data().id, name: cached.data().name, fromCache: true };
-  }
-
-  // Search all_leagues for a match
-  const frag = spec.frag.toLowerCase();
-  const candidates = allLeagues.filter(l =>
-    l.strSport === "Soccer" &&
-    l.strLeague.toLowerCase().includes(frag)
-  );
-
-  if (candidates.length === 0) return null;
-
-  // Prefer the closest name match (shortest strLeague that contains frag)
-  candidates.sort((a, b) => a.strLeague.length - b.strLeague.length);
-  const best = candidates[0];
-
-  // Cache it
-  await db.collection("tsdbLeagueIds").doc(spec.code).set({
-    code: spec.code,
-    id: best.idLeague,
-    name: best.strLeague,
-    discoveredAt: Timestamp.now()
-  }, { merge: true });
-
-  return { id: best.idLeague, name: best.strLeague, fromCache: false };
-}
-
-// ============================================================
-// State — pick next league to process
+// Cycle state — pick next league
 // ============================================================
 async function pickNextLeague() {
   const stateSnap = await db.collection("tsdbState").get();
   const doneCodes = new Set();
   stateSnap.forEach(d => doneCodes.add(d.id));
 
-  // Build resolved league list (skip football-data covered)
-  const allLeagues = await getAllLeaguesFromApi();
-  const resolved = [];
-
-  for (const spec of TARGET_LEAGUES) {
-    if (FOOTBALL_DATA_COVERED.has(spec.code)) continue;
-    try {
-      const info = await discoverLeagueId(spec, allLeagues);
-      if (info) {
-        resolved.push({ ...spec, id: info.id, resolvedName: info.name });
-      } else {
-        console.log(`   ⚠️ Could not resolve ${spec.code} (${spec.frag})`);
-      }
-      await new Promise(r => setTimeout(r, 1500));
-    } catch (e) {
-      console.log(`   ⚠️ Resolve failed for ${spec.code}: ${e.message}`);
-    }
-  }
-
-  console.log(`   Resolved ${resolved.length} leagues`);
-
-  // Pick the first not yet done
-  for (const league of resolved) {
+  for (const league of TARGET_LEAGUES) {
     if (!doneCodes.has(league.code)) return league;
   }
 
-  // All done → reset cycle
-  console.log("🔄 Cycle complete — resetting state for next cycle");
-  const resetBatch = db.batch();
-  stateSnap.docs.forEach(d => resetBatch.delete(d.ref));
-  await resetBatch.commit();
-  return resolved[0];
+  // All 3 done → reset
+  console.log("🔄 All 3 leagues done — resetting cycle");
+  const b = db.batch();
+  stateSnap.docs.forEach(d => b.delete(d.ref));
+  await b.commit();
+  return TARGET_LEAGUES[0];
 }
 
 async function markLeagueDone(league) {
   await db.collection("tsdbState").doc(league.code).set({
-    code: league.code,
-    name: league.name,
-    id: league.id,
+    code: league.code, name: league.name, id: league.id,
     doneAt: Timestamp.now()
   });
 }
@@ -312,41 +195,35 @@ async function main() {
   console.log("TheSportsDB sync started at", new Date().toISOString());
 
   const league = await pickNextLeague();
-  if (!league) { console.error("No league resolved — exiting"); process.exit(1); }
+  console.log(`\n═══ Processing: ${league.name} (${league.code}, id=${league.id}) ═══`);
 
-  console.log(`\n═══ Processing: ${league.name} (${league.code}) ═══`);
-  console.log(`   TSDB id=${league.id}, actual name="${league.resolvedName || league.name}"`);
-
-  // Fetch next + past for this single league
   let nextEvents = [], pastEvents = [];
   try {
     const n = await api(`eventsnextleague.php?id=${league.id}`);
-    const rawNext = n.events || [];
-    nextEvents = rawNext.map(e => normalizeEvent(e, league)).filter(Boolean);
-    console.log(`   next: ${nextEvents.length} valid / ${rawNext.length} raw`);
-  } catch (e) {
-    console.warn(`   next failed: ${e.message}`);
-  }
+    const raw = n.events || [];
+    nextEvents = raw.map(e => normalizeEvent(e, league)).filter(Boolean);
+    console.log(`   next: ${nextEvents.length} valid / ${raw.length} raw`);
+  } catch (e) { console.warn(`   next failed: ${e.message}`); }
+
   await new Promise(r => setTimeout(r, 3000));
+
   try {
     const p = await api(`eventspastleague.php?id=${league.id}`);
-    const rawPast = p.events || [];
-    pastEvents = rawPast.map(e => normalizeEvent(e, league)).filter(Boolean);
-    console.log(`   past: ${pastEvents.length} valid / ${rawPast.length} raw`);
-  } catch (e) {
-    console.warn(`   past failed: ${e.message}`);
-  }
+    const raw = p.events || [];
+    pastEvents = raw.map(e => normalizeEvent(e, league)).filter(Boolean);
+    console.log(`   past: ${pastEvents.length} valid / ${raw.length} raw`);
+  } catch (e) { console.warn(`   past failed: ${e.message}`); }
 
   const combined = [...pastEvents, ...nextEvents];
-  console.log(`   total valid: ${combined.length} events`);
+  console.log(`   total valid: ${combined.length}`);
 
   if (combined.length === 0) {
-    console.log(`   ⚠️ No valid events — check ID/fragment`);
+    console.log(`   ⚠️ No valid events for ${league.name}`);
     await markLeagueDone(league);
     process.exit(0);
   }
 
-  // Write to /syncMatches
+  // Write /syncMatches
   const batch = db.batch();
   for (const m of combined) {
     batch.set(db.collection("syncMatches").doc(m.fixtureId), {
@@ -361,7 +238,7 @@ async function main() {
     .where("status", "==", "FINISHED")
     .get();
   const history = histSnap.docs.map(d => d.data());
-  console.log(`   history: ${history.length} finished matches`);
+  console.log(`   history: ${history.length} finished`);
 
   // Fit + predict
   if (history.length >= MIN_MATCHES_FOR_MODEL && nextEvents.length > 0) {
@@ -372,9 +249,10 @@ async function main() {
       for (const m of nextEvents) {
         const pred = predictFromModel(model, m.home, m.away);
         if (!pred) continue;
-        if (!Number.isFinite(pred.xgHome) || !Number.isFinite(pred.xgAway)
-            || pred.xgHome <= 0.15 || pred.xgAway <= 0.15
-            || pred.xgHome > 4.5 || pred.xgAway > 4.5) continue;
+        if (!Number.isFinite(pred.xgHome) || !Number.isFinite(pred.xgAway)) continue;
+        if (pred.xgHome <= 0.15 || pred.xgAway <= 0.15) continue;
+        if (pred.xgHome > 4.5 || pred.xgAway > 4.5) continue;
+
         predBatch.set(db.collection("predictions").doc(m.fixtureId), {
           fixtureId: m.fixtureId,
           homeTeam: m.home, awayTeam: m.away,
@@ -400,7 +278,7 @@ async function main() {
   console.log(`   ✅ Marked ${league.code} done`);
 
   const stateSnap = await db.collection("tsdbState").get();
-  console.log(`\n📊 Progress: ${stateSnap.size}/${TARGET_LEAGUES.length - FOOTBALL_DATA_COVERED.size} leagues`);
+  console.log(`\n📊 Progress: ${stateSnap.size}/${TARGET_LEAGUES.length} leagues`);
 
   process.exit(0);
 }
