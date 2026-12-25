@@ -1,10 +1,11 @@
 // ============================================================
-// TheSportsDB sync — key 123
-// 1 request per league per run:
-//   - eventsnextleague.php → upcoming matches
-//   - eventspastleague.php → recent finished matches
-// Alternates between the two based on run parity, so we stay
-// under 30 req/min AND accumulate history over multiple runs.
+// TheSportsDB sync — one league per run
+// - Excludes leagues already covered by football-data.org
+// - Picks the next undone league from /tsdbState
+// - Fetches upcoming + past for that single league
+// - Fits Poisson on all history, writes /predictions
+// - Marks the league done → next run picks the next one
+// - Full cycle over 36 leagues ≈ 9 hours (every 15 min)
 // ============================================================
 
 const admin = require("firebase-admin");
@@ -13,10 +14,8 @@ const axios = require("axios");
 const SA_JSON = process.env.FIREBASE_SERVICE_ACCOUNT;
 const TSDB_KEY = process.env.THESPORTSDB_KEY || "123";
 const TSDB_BASE = "https://www.thesportsdb.com/api/v1/json";
-const DELAY_MS = 2200;
 const RHO = -0.13;
 const MAX_GOALS = 9;
-const BATCH_SIZE = 400;
 const MIN_MATCHES_FOR_MODEL = 10;
 
 if (!SA_JSON) { console.error("Missing FIREBASE_SERVICE_ACCOUNT"); process.exit(1); }
@@ -27,7 +26,13 @@ if (!admin.apps.length) admin.initializeApp({ credential: admin.credential.cert(
 const db = admin.firestore();
 const Timestamp = admin.firestore.Timestamp;
 
-const LEAGUES = [
+// Leagues already covered by football-data.org — DO NOT fetch from TheSportsDB
+const FOOTBALL_DATA_COVERED = new Set([
+  "PL", "PD", "SA", "BL1", "FL1", "DED", "PPL", "BSA", "ELC", "CL", "EC", "WC"
+]);
+
+// TheSportsDB league IDs — all 36, minus the football-data.org ones
+const ALL_LEAGUES = [
   { id: "4328", code: "PL",    name: "Premier League" },
   { id: "4335", code: "PD",    name: "La Liga" },
   { id: "4332", code: "SA",    name: "Serie A" },
@@ -65,6 +70,9 @@ const LEAGUES = [
   { id: "4481", code: "EL",    name: "Europa League" },
   { id: "4482", code: "UECL",  name: "Conference League" }
 ];
+
+// Only TheSportsDB leagues NOT covered by football-data.org
+const LEAGUES = ALL_LEAGUES.filter(l => !FOOTBALL_DATA_COVERED.has(l.code));
 
 // ============================================================
 // MATH
@@ -152,7 +160,7 @@ function predictFromModel(model, home, away) {
 }
 
 // ============================================================
-// TheSportsDB fetch — alternate next / past to stay under 429
+// TheSportsDB API
 // ============================================================
 async function api(path) {
   const url = `${TSDB_BASE}/${TSDB_KEY}/${path}`;
@@ -188,132 +196,130 @@ function normalizeEvent(e, league) {
   };
 }
 
-async function fetchNext(league) {
-  try {
-    const d = await api(`eventsnextleague.php?id=${league.id}`);
-    return (d.events || []).map(e => normalizeEvent(e, league)).filter(Boolean);
-  } catch (e) {
-    console.warn(`   next: ${e.message}`);
-    return [];
+// ============================================================
+// STATE — pick which league to fetch next
+// /tsdbState/{leagueId}: { doneAt, cycle }
+// ============================================================
+async function pickNextLeague() {
+  const stateSnap = await db.collection("tsdbState").get();
+  const doneIds = new Set();
+  stateSnap.forEach(d => doneIds.add(d.id));
+
+  // Find the first league not yet done in this cycle
+  for (const league of LEAGUES) {
+    if (!doneIds.has(league.id)) return league;
   }
+
+  // All leagues done → start a new cycle: clear state
+  console.log("🔄 All leagues processed — starting a new cycle");
+  const resetBatch = db.batch();
+  stateSnap.docs.forEach(d => resetBatch.delete(d.ref));
+  await resetBatch.commit();
+  return LEAGUES[0];
 }
 
-async function fetchPast(league) {
-  try {
-    const d = await api(`eventspastleague.php?id=${league.id}`);
-    return (d.events || []).map(e => normalizeEvent(e, league)).filter(Boolean);
-  } catch (e) {
-    console.warn(`   past: ${e.message}`);
-    return [];
-  }
+async function markLeagueDone(league) {
+  await db.collection("tsdbState").doc(league.id).set({
+    leagueId: league.id,
+    code: league.code,
+    name: league.name,
+    doneAt: Timestamp.now()
+  });
 }
 
 // ============================================================
-// MAIN — alternate next/past by run parity
+// MAIN — one league per run
 // ============================================================
 async function main() {
   console.log("TheSportsDB sync started at", new Date().toISOString());
-  console.log(`Leagues: ${LEAGUES.length}`);
+  console.log(`Leagues configured (excluding football-data.org): ${LEAGUES.length}`);
 
-  // Run parity: on even UTC hours fetch "next", odd hours fetch "past"
-  const hour = new Date().getUTCHours();
-  const mode = (hour % 2 === 0) ? "next" : "past";
-  console.log(`Run mode: ${mode} (hour=${hour})`);
+  const league = await pickNextLeague();
+  console.log(`\n═══ Processing: ${league.name} (${league.code}) ═══`);
 
-  let totalMatches = 0, totalPred = 0, leaguesWithData = 0;
-
-  for (const league of LEAGUES) {
-    console.log(`\n─── ${league.name} (${league.code}) ───`);
-    try {
-      // Always fetch "next" so predictions are fresh
-      const nextEvents = await fetchNext(league);
-      console.log(`   ${nextEvents.length} upcoming`);
-
-      // Also fetch "past" — but only every other hour to stay under quota
-      let pastEvents = [];
-      if (mode === "past") {
-        await new Promise(r => setTimeout(r, DELAY_MS));
-        pastEvents = await fetchPast(league);
-        console.log(`   ${pastEvents.length} finished (past)`);
-      }
-
-      const combined = [...pastEvents, ...nextEvents];
-      if (combined.length === 0) {
-        console.log(`   ⚠️ No events (ID ${league.id})`);
-        await new Promise(r => setTimeout(r, DELAY_MS));
-        continue;
-      }
-      leaguesWithData++;
-
-      // Write matches
-      const matchOps = combined.map(m => ({
-        type: "set",
-        ref: db.collection("syncMatches").doc(m.fixtureId),
-        data: { ...m, updatedAt: Timestamp.now() }
-      }));
-      for (let i = 0; i < matchOps.length; i += BATCH_SIZE) {
-        const chunk = matchOps.slice(i, i + BATCH_SIZE);
-        const b = db.batch();
-        chunk.forEach(op => b.set(op.ref, op.data, { merge: true }));
-        await b.commit();
-      }
-      totalMatches += combined.length;
-
-      // Fit model on all finished matches stored so far for this league
-      const histSnap = await db.collection("syncMatches")
-        .where("leagueCode", "==", league.code)
-        .where("status", "==", "FINISHED")
-        .get();
-      const hist = histSnap.docs.map(d => d.data());
-
-      if (hist.length >= MIN_MATCHES_FOR_MODEL && nextEvents.length > 0) {
-        const model = fitFromMatches(hist);
-        if (model) {
-          const predOps = [];
-          for (const m of nextEvents) {
-            const pred = predictFromModel(model, m.home, m.away);
-            if (!pred) continue;
-            if (!Number.isFinite(pred.xgHome) || !Number.isFinite(pred.xgAway)
-                || pred.xgHome <= 0.15 || pred.xgAway <= 0.15
-                || pred.xgHome > 4.5 || pred.xgAway > 4.5) continue;
-            predOps.push({
-              type: "set",
-              ref: db.collection("predictions").doc(m.fixtureId),
-              data: {
-                fixtureId: m.fixtureId,
-                homeTeam: m.home, awayTeam: m.away,
-                leagueId: m.leagueId, leagueCode: m.leagueCode, leagueName: m.leagueName,
-                kickoff: Timestamp.fromDate(new Date(m.utcDate)),
-                xgHome: pred.xgHome, xgAway: pred.xgAway,
-                probHome: pred.pH, probDraw: pred.pD, probAway: pred.pA,
-                topScoreline: pred.topScoreline, topScorelineProb: pred.topScorelineProb,
-                modelSource: "thesportsdb-poisson",
-                generatedAt: Timestamp.now()
-              }
-            });
-          }
-          for (let i = 0; i < predOps.length; i += BATCH_SIZE) {
-            const chunk = predOps.slice(i, i + BATCH_SIZE);
-            const b = db.batch();
-            chunk.forEach(op => b.set(op.ref, op.data, { merge: true }));
-            await b.commit();
-          }
-          totalPred += predOps.length;
-          console.log(`   ${predOps.length} predictions (model on ${hist.length} history)`);
-        }
-      } else {
-        console.log(`   Skipping predictions (history: ${hist.length}/${MIN_MATCHES_FOR_MODEL})`);
-      }
-
-      await new Promise(r => setTimeout(r, DELAY_MS));
-    } catch (e) {
-      console.error(`   ${league.name} failed: ${e.message}`);
-      await new Promise(r => setTimeout(r, DELAY_MS));
-    }
+  // Fetch upcoming + past for this ONE league
+  let nextEvents = [], pastEvents = [];
+  try {
+    const n = await api(`eventsnextleague.php?id=${league.id}`);
+    nextEvents = (n.events || []).map(e => normalizeEvent(e, league)).filter(Boolean);
+    console.log(`   next: ${nextEvents.length} events`);
+  } catch (e) {
+    console.warn(`   next failed: ${e.message}`);
+  }
+  await new Promise(r => setTimeout(r, 3000));
+  try {
+    const p = await api(`eventspastleague.php?id=${league.id}`);
+    pastEvents = (p.events || []).map(e => normalizeEvent(e, league)).filter(Boolean);
+    console.log(`   past: ${pastEvents.length} events`);
+  } catch (e) {
+    console.warn(`   past failed: ${e.message}`);
   }
 
-  console.log(`\n✅ TheSportsDB sync complete:`);
-  console.log(`   ${totalMatches} matches, ${totalPred} predictions, ${leaguesWithData}/${LEAGUES.length} leagues had data`);
+  const combined = [...pastEvents, ...nextEvents];
+  console.log(`   total: ${combined.length} events`);
+
+  // Write /syncMatches
+  const batch = db.batch();
+  for (const m of combined) {
+    batch.set(db.collection("syncMatches").doc(m.fixtureId), {
+      ...m,
+      updatedAt: Timestamp.now()
+    }, { merge: true });
+  }
+  await batch.commit();
+
+  // Load historical finished matches for this league from Firestore
+  const histSnap = await db.collection("syncMatches")
+    .where("leagueCode", "==", league.code)
+    .where("status", "==", "FINISHED")
+    .get();
+  const history = histSnap.docs.map(d => d.data());
+  console.log(`   history in Firestore: ${history.length} finished matches`);
+
+  // Fit Poisson & predict
+  if (history.length >= MIN_MATCHES_FOR_MODEL && nextEvents.length > 0) {
+    const model = fitFromMatches(history);
+    if (model) {
+      const predBatch = db.batch();
+      let predCount = 0;
+      for (const m of nextEvents) {
+        const pred = predictFromModel(model, m.home, m.away);
+        if (!pred) continue;
+        if (!Number.isFinite(pred.xgHome) || !Number.isFinite(pred.xgAway)
+            || pred.xgHome <= 0.15 || pred.xgAway <= 0.15
+            || pred.xgHome > 4.5 || pred.xgAway > 4.5) continue;
+        predBatch.set(db.collection("predictions").doc(m.fixtureId), {
+          fixtureId: m.fixtureId,
+          homeTeam: m.home, awayTeam: m.away,
+          leagueId: m.leagueId, leagueCode: m.leagueCode, leagueName: m.leagueName,
+          kickoff: Timestamp.fromDate(new Date(m.utcDate)),
+          xgHome: pred.xgHome, xgAway: pred.xgAway,
+          probHome: pred.pH, probDraw: pred.pD, probAway: pred.pA,
+          topScoreline: pred.topScoreline,
+          topScorelineProb: pred.topScorelineProb,
+          modelSource: "thesportsdb-poisson",
+          generatedAt: Timestamp.now()
+        }, { merge: true });
+        predCount++;
+      }
+      await predBatch.commit();
+      console.log(`   ✅ ${predCount} predictions written`);
+    }
+  } else {
+    console.log(`   Skipping predictions (history ${history.length}/${MIN_MATCHES_FOR_MODEL}, upcoming ${nextEvents.length})`);
+  }
+
+  // Mark league done
+  await markLeagueDone(league);
+  console.log(`   ✅ Marked ${league.code} done — next run picks the next league`);
+
+  // Show progress
+  const stateSnap = await db.collection("tsdbState").get();
+  console.log(`\n📊 Cycle progress: ${stateSnap.size}/${LEAGUES.length} leagues processed`);
+  if (stateSnap.size >= LEAGUES.length) {
+    console.log(`   🎉 Cycle complete — next run will reset and start again`);
+  }
+
   process.exit(0);
 }
 
