@@ -14,8 +14,8 @@ on:
           - fixtures
           - odds
           - cleanup
-          - openligadb
-          - fbref
+          - sofascore
+          - bridge
           - all
 
 jobs:
@@ -43,6 +43,20 @@ jobs:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
         run: node scripts/cleanup-backtests.js
 
+      - name: Run SofaScore sync
+        if: |
+          (github.event_name == 'workflow_dispatch' && (github.event.inputs.mode == 'sofascore' || github.event.inputs.mode == 'all'))
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: node scripts/sync-sofascore.js
+
+      - name: Run bridge (league xG baselines)
+        if: |
+          (github.event_name == 'workflow_dispatch' && (github.event.inputs.mode == 'bridge' || github.event.inputs.mode == 'all'))
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: node scripts/sync-bridge.js
+
       - name: Run fixture sync (football-data.org)
         if: |
           github.event_name == 'schedule' ||
@@ -51,20 +65,6 @@ jobs:
           FOOTBALL_DATA_TOKEN: ${{ secrets.FOOTBALL_DATA_TOKEN }}
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
         run: node scripts/sync.js
-
-      - name: Run OpenLigaDB sync
-        if: |
-          (github.event_name == 'workflow_dispatch' && (github.event.inputs.mode == 'openligadb' || github.event.inputs.mode == 'all'))
-        env:
-          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
-        run: node scripts/sync-openligadb.js
-
-      - name: Run FBref sync
-        if: |
-          (github.event_name == 'workflow_dispatch' && (github.event.inputs.mode == 'fbref' || github.event.inputs.mode == 'all'))
-        env:
-          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
-        run: node scripts/sync-fbref.js
 
       - name: Run odds sync
         if: |
