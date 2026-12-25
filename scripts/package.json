@@ -4,10 +4,15 @@
   "private": true,
   "type": "commonjs",
   "scripts": {
-    "sync": "node sync.js"
+    "sync": "node sync.js",
+    "sync:odds": "node sync-odds.js",
+    "sync:openligadb": "node sync-openligadb.js",
+    "sync:fbref": "node sync-fbref.js",
+    "cleanup": "node cleanup-backtests.js"
   },
   "dependencies": {
     "axios": "^1.7.7",
-    "firebase-admin": "^12.7.0"
+    "firebase-admin": "^12.7.0",
+    "cheerio": "^1.0.0"
   }
 }

@@ -12,14 +12,16 @@ on:
         type: choice
         options:
           - fixtures
-          - cleanup
           - odds
+          - cleanup
+          - openligadb
+          - fbref
           - all
 
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repo
@@ -36,13 +38,12 @@ jobs:
           npm install --no-audit --no-fund
 
       - name: Cleanup backtest docs
-        if: |
-          github.event_name == 'workflow_dispatch' && (github.event.inputs.mode == 'cleanup' || github.event.inputs.mode == 'all')
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'cleanup'
         env:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
         run: node scripts/cleanup-backtests.js
 
-      - name: Run fixture sync
+      - name: Run fixture sync (football-data.org)
         if: |
           github.event_name == 'schedule' ||
           (github.event_name == 'workflow_dispatch' && (github.event.inputs.mode == 'fixtures' || github.event.inputs.mode == 'all'))
@@ -51,9 +52,23 @@ jobs:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
         run: node scripts/sync.js
 
+      - name: Run OpenLigaDB sync
+        if: |
+          (github.event_name == 'workflow_dispatch' && (github.event.inputs.mode == 'openligadb' || github.event.inputs.mode == 'all'))
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: node scripts/sync-openligadb.js
+
+      - name: Run FBref sync
+        if: |
+          (github.event_name == 'workflow_dispatch' && (github.event.inputs.mode == 'fbref' || github.event.inputs.mode == 'all'))
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: node scripts/sync-fbref.js
+
       - name: Run odds sync
         if: |
-          github.event_name == 'workflow_dispatch' && (github.event.inputs.mode == 'odds' || github.event.inputs.mode == 'all')
+          (github.event_name == 'workflow_dispatch' && (github.event.inputs.mode == 'odds' || github.event.inputs.mode == 'all'))
         env:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
           ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
