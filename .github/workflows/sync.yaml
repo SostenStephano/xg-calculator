@@ -11,10 +11,10 @@ on:
         default: "fixtures"
         type: choice
         options:
-          - fixtures          # football-data.org sync (grades + predictions)
-          - sofascore         # SofaScore fixtures + xG (needs residential IP)
-          - bridge            # league xG baselines
-          - sofascore-predict # generate /predictions for all 38 SofaScore leagues
+          - fixtures              # football-data.org sync (grades + predictions)
+          - fbref                 # FBref team xG + fixtures (36 leagues)
+          - bridge                # league xG baselines from /teamXg
+          - fbref-predict         # generate /predictions for FBref leagues
           - odds
           - cleanup
           - all
@@ -25,11 +25,9 @@ jobs:
     timeout-minutes: 45
 
     steps:
-      - name: Checkout repo
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: '20'
 
@@ -44,26 +42,26 @@ jobs:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
         run: node scripts/cleanup-backtests.js
 
-      - name: Run SofaScore sync
+      - name: Run FBref sync
         if: |
-          (github.event_name == 'workflow_dispatch' && (github.event.inputs.mode == 'sofascore' || github.event.inputs.mode == 'all'))
+          (github.event_name == 'workflow_dispatch' && (github.event.inputs.mode == 'fbref' || github.event.inputs.mode == 'all'))
         env:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
-        run: node scripts/sync-sofascore.js
+        run: node scripts/sync-fbref.js
 
-      - name: Run bridge (league xG baselines)
+      - name: Run bridge
         if: |
           (github.event_name == 'workflow_dispatch' && (github.event.inputs.mode == 'bridge' || github.event.inputs.mode == 'all'))
         env:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
         run: node scripts/sync-bridge.js
 
-      - name: Run SofaScore predictions generator
+      - name: Run FBref predictions
         if: |
-          (github.event_name == 'workflow_dispatch' && (github.event.inputs.mode == 'sofascore-predict' || github.event.inputs.mode == 'all'))
+          (github.event_name == 'workflow_dispatch' && (github.event.inputs.mode == 'fbref-predict' || github.event.inputs.mode == 'all'))
         env:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
-        run: node scripts/sync-predictions-from-sofascore.js
+        run: node scripts/sync-predictions-from-fbref.js
 
       - name: Run fixture sync (football-data.org)
         if: |

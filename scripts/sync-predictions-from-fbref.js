@@ -1,8 +1,7 @@
 // ============================================================
-// Generate /predictions from SofaScore /syncMatches + /teamXg
+// Generate /predictions from FBref fixtures + teamXg
 // Uses the same Poisson/Dixon-Coles model as sync.js.
-// Writes to /predictions with leagueCode prefix "ss_".
-// Run AFTER sync-sofascore.js + sync-bridge.js.
+// Run after sync-fbref.js and sync-bridge.js.
 // ============================================================
 
 const admin = require("firebase-admin");
@@ -19,9 +18,7 @@ const Timestamp = admin.firestore.Timestamp;
 const RHO = -0.13;
 const MAX_GOALS = 9;
 const BATCH_SIZE = 400;
-const MIN_MATCHES_FOR_XG = 2;   // allow teams with 2+ matches
 
-// ---------- MATH ----------
 function logFactorial(k) { let s = 0; for (let i = 2; i <= k; i++) s += Math.log(i); return s; }
 function poissonPmf(k, l) { if (l <= 0) return k === 0 ? 1 : 0; return Math.exp(-l + k * Math.log(l) - logFactorial(k)); }
 function dixonColesTau(k, h, xh, xa, rho) {
@@ -84,7 +81,7 @@ function predictMatch(homeName, awayName, xgByTeam, baselineByLeague, defaultBas
   const ht = xgByTeam[hKey];
   const at = xgByTeam[aKey];
   if (!ht || !at) return null;
-  if (ht.matches < MIN_MATCHES_FOR_XG || at.matches < MIN_MATCHES_FOR_XG) return null;
+  if (ht.matches < 2 || at.matches < 2) return null;
 
   const baseline = baselineByLeague[ht.leagueCode] || baselineByLeague[at.leagueCode] || defaultBaseline;
   if (!baseline) return null;
@@ -95,7 +92,6 @@ function predictMatch(homeName, awayName, xgByTeam, baselineByLeague, defaultBas
 
   const xgHomeRaw = baseline.avgXgFor * hAD.att * aAD.def;
   const xgAwayRaw = baseline.avgXgFor * aAD.att * hAD.def;
-
   const goalsHome = (ht.goalsFor || ht.xgFor) * 0.9;
   const goalsAway = (at.goalsFor || at.xgFor) * 0.9;
 
@@ -118,11 +114,9 @@ function predictMatch(homeName, awayName, xgByTeam, baselineByLeague, defaultBas
   };
 }
 
-// ---------- MAIN ----------
 async function main() {
-  console.log("SofaScore predictions sync started at", new Date().toISOString());
+  console.log("FBref predictions generator started at", new Date().toISOString());
 
-  // Load team xG (indexed by normalized name)
   const teamSnap = await db.collection("teamXg").get();
   const xgByTeam = {};
   teamSnap.forEach(d => {
@@ -132,7 +126,6 @@ async function main() {
   });
   console.log(`Loaded ${Object.keys(xgByTeam).length} team xG profiles`);
 
-  // Load league baselines
   const baseSnap = await db.collection("leagueXgBaseline").get();
   const baselineByLeague = {};
   let sumXg = 0, nBase = 0;
@@ -147,68 +140,50 @@ async function main() {
   };
   console.log(`Loaded ${nBase} league baselines (default avgXg ${defaultBaseline.avgXgFor.toFixed(2)})`);
 
-  // Load upcoming SofaScore matches
-  const now = Date.now();
   const matchSnap = await db.collection("syncMatches")
-    .where("source", "==", "sofascore")
+    .where("source", "==", "fbref")
     .where("status", "==", "SCHEDULED")
     .get();
+  console.log(`Upcoming FBref matches: ${matchSnap.size}`);
 
-  const upcoming = [];
+  const now = Date.now();
+  const ops = [];
+  let written = 0, skippedNoXg = 0;
+
   matchSnap.forEach(d => {
     const m = d.data();
     const t = new Date(m.utcDate).getTime();
-    if (t >= now - 3600000) upcoming.push({ id: d.id, ...m });
-  });
-  console.log(`Upcoming SofaScore matches: ${upcoming.length}`);
+    if (t < now - 3600000) return;
 
-  // Predict each
-  let written = 0, skippedNoXg = 0;
-  const ops = [];
-
-  for (const m of upcoming) {
     const pred = predictMatch(m.home, m.away, xgByTeam, baselineByLeague, defaultBaseline);
-    if (!pred) { skippedNoXg++; continue; }
+    if (!pred) { skippedNoXg++; return; }
 
     ops.push({
       type: "set",
       ref: db.collection("predictions").doc(m.fixtureId),
       data: {
         fixtureId: m.fixtureId,
-        homeTeam: m.home,
-        awayTeam: m.away,
-        leagueId: m.leagueId,
-        leagueCode: m.leagueCode,
-        leagueName: m.leagueName,
+        homeTeam: m.home, awayTeam: m.away,
+        leagueId: m.leagueId, leagueCode: m.leagueCode, leagueName: m.leagueName,
         kickoff: Timestamp.fromDate(new Date(m.utcDate)),
-        xgHome: pred.xgHome,
-        xgAway: pred.xgAway,
-        probHome: pred.pH,
-        probDraw: pred.pD,
-        probAway: pred.pA,
-        topScoreline: pred.topScoreline,
-        topScorelineProb: pred.topScorelineProb,
-        modelSource: "sofascore-xg",
+        xgHome: pred.xgHome, xgAway: pred.xgAway,
+        probHome: pred.pH, probDraw: pred.pD, probAway: pred.pA,
+        topScoreline: pred.topScoreline, topScorelineProb: pred.topScorelineProb,
+        modelSource: "fbref-xg",
         generatedAt: Timestamp.now()
       }
     });
+  });
 
-    if (ops.length >= BATCH_SIZE) {
-      const b = db.batch();
-      ops.forEach(op => b.set(op.ref, op.data, { merge: true }));
-      await b.commit();
-      written += ops.length;
-      ops.length = 0;
-    }
-  }
-  if (ops.length > 0) {
+  for (let i = 0; i < ops.length; i += BATCH_SIZE) {
+    const chunk = ops.slice(i, i + BATCH_SIZE);
     const b = db.batch();
-    ops.forEach(op => b.set(op.ref, op.data, { merge: true }));
+    chunk.forEach(op => b.set(op.ref, op.data, { merge: true }));
     await b.commit();
-    written += ops.length;
+    written += chunk.length;
   }
 
-  console.log(`✅ SofaScore predictions: ${written} written, ${skippedNoXg} skipped (no xG)`);
+  console.log(`✅ FBref predictions: ${written} written, ${skippedNoXg} skipped (no xG)`);
   process.exit(0);
 }
 
