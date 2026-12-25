@@ -1,9 +1,11 @@
 // ============================================================
 // BetPawa-style Fixtures View
-// - Home shows a 5-day window: -2d … +2d (grouped by day)
+// - 5-day window: -2d … +2d (grouped by day)
 // - League pills for all leagues in /predictions
 // - Click league → 3 gameweek tabs (Last / Current / Next)
 // - Click match → full detail view (all markets)
+// - Green shading strictly follows top-5 consensus
+// - No false shading when probabilities are missing
 // ============================================================
 
 import { subscribePredictions, subscribeResults, subscribeClosingOdds } from "./data-store.js";
@@ -13,7 +15,7 @@ let allPredictions = [];
 let allResults = [];
 let oddsByFixture = {};
 let activeLeague = null;
-let activeTab = "next";
+let activeTab = "current";
 let activeFixtureId = null;
 
 function escapeHtml(s) {
@@ -42,7 +44,7 @@ function dayBucketLabel(kickoffDate) {
   if (diff === 1) return "Tomorrow";
   if (diff === -2) return "2 days ago";
   if (diff === 2) return "In 2 days";
-  return null; // outside window
+  return null;
 }
 
 function bucketByGameweek(matches) {
@@ -90,6 +92,7 @@ function topDoubleChance(top5) {
   const o = outcomeOf(top5[0].k, top5[0].h);
   return { "1X": o === "home" || o === "draw", "X2": o === "away" || o === "draw", "12": o === "home" || o === "away" };
 }
+
 const isBTTSYes = (k, h) => k > 0 && h > 0;
 const isBTTSNo = (k, h) => k === 0 || h === 0;
 const overLine = l => (k, h) => (k + h) > l;
@@ -98,6 +101,7 @@ const homeCleanSheet = (k, h) => h === 0;
 const homeNoCleanSheet = (k, h) => h > 0;
 const awayCleanSheet = (k, h) => k === 0;
 const awayNoCleanSheet = (k, h) => k > 0;
+
 const MULTISCORE_GROUPS = [
   { label: "1-0, 2-0 or 3-0", test: (k, h) => [[1,0],[2,0],[3,0]].some(([a,b]) => a===k && b===h) },
   { label: "0-1, 0-2 or 0-3", test: (k, h) => [[0,1],[0,2],[0,3]].some(([a,b]) => a===k && b===h) },
@@ -121,15 +125,10 @@ function renderHomeView() {
     </button>
   `).join("");
 
-  // Filter to 5-day window
   const windowed = allPredictions
-    .filter(p => {
-      const d = toDate(p.kickoff);
-      return dayBucketLabel(d) != null;
-    })
+    .filter(p => dayBucketLabel(toDate(p.kickoff)) != null)
     .sort((a, b) => toDate(a.kickoff) - toDate(b.kickoff));
 
-  // Group by bucket
   const buckets = { "2 days ago": [], "Yesterday": [], "Today": [], "Tomorrow": [], "In 2 days": [] };
   for (const p of windowed) {
     const lbl = dayBucketLabel(toDate(p.kickoff));
@@ -264,7 +263,7 @@ function renderGradedResultCard(r) {
 }
 
 // ============================================================
-// Upcoming match card
+// Upcoming match card — FIXED: no false green shading
 // ============================================================
 function renderMatchCard(p) {
   const kickoff = toDate(p.kickoff);
@@ -273,18 +272,26 @@ function renderMatchCard(p) {
   const timeStr = fmtTime(kickoff);
   const odds = oddsByFixture[p.id];
   const o = odds?.odds;
+
   const stats = isValidXg(p) ? computeStats(p.xgHome, p.xgAway) : null;
   const top5 = stats ? getTop5Scores(stats) : [];
-  const shade = stats ? top1x2(top5) : {
-    home: p.probHome >= p.probDraw && p.probHome >= p.probAway,
-    draw: p.probDraw > p.probHome && p.probDraw >= p.probAway,
-    away: p.probAway > p.probHome && p.probAway > p.probDraw
-  };
+
+  // ---- FIXED SHADING: only shade if there are real probabilities ----
+  const hasProbs = (p.probHome || 0) + (p.probDraw || 0) + (p.probAway || 0) > 0;
+  const shade = stats
+    ? top1x2(top5)
+    : (hasProbs ? {
+        home: p.probHome >= p.probDraw && p.probHome >= p.probAway,
+        draw: p.probDraw > p.probHome && p.probDraw >= p.probAway,
+        away: p.probAway > p.probHome && p.probAway > p.probDraw
+      } : { home: false, draw: false, away: false });
+
   const box = (label, value, on) => `
     <div class="bp-odd-btn ${on ? "fav" : ""}">
       <span class="bp-odd-label">${label}</span>
       <span class="bp-odd-val">${value}</span>
     </div>`;
+
   return `
     <div class="bp-match-card" data-fid="${p.id}">
       <div class="bp-match-time">${timeStr} ${day} ${dateStr}</div>
