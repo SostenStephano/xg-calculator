@@ -1045,3 +1045,13 @@ select:focus { outline: none; border-color: #38bdf8; }
 }
 .acc-chip.ok { background: #14532d; color: #86efac; border-color: #22c55e; }
 .acc-chip.miss { background: #7f1d1d; color: #fca5a5; border-color: #b91c1c; }
+.bp-day-header {
+  font-size: 0.8rem;
+  color: #94a3b8;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  font-weight: 700;
+  margin-top: 16px;
+  margin-bottom: 6px;
+  padding-left: 4px;
+}

@@ -2,7 +2,8 @@ name: Sync Football Data
 
 on:
   schedule:
-    - cron: '0 2 * * *'
+    - cron: '0 2 * * *'   # daily 02:00 UTC
+    - cron: '0 10 * * *'  # daily 10:00 UTC (mid-morning refresh)
   workflow_dispatch:
     inputs:
       mode:
@@ -11,11 +12,10 @@ on:
         default: "fixtures"
         type: choice
         options:
-          - fixtures              # football-data.org sync (grades + predictions               # FBref team xG + fixtures (36 leagues)
-          - bridge                # league xG baselines from /teamXg # generate /predictions for FBref leagues
+          - fixtures
+          - thesportsdb
           - odds
           - cleanup
-          - thesportsdb
           - all
 
 jobs:
@@ -25,11 +25,9 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
-
       - name: Install dependencies
         run: |
           cd scripts
@@ -41,12 +39,14 @@ jobs:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
         run: node scripts/cleanup-backtests.js
 
-      - name: Run bridge
+      - name: Run TheSportsDB sync
         if: |
-          (github.event_name == 'workflow_dispatch' && (github.event.inputs.mode == 'bridge' || github.event.inputs.mode == 'all'))
+          (github.event_name == 'workflow_dispatch' && (github.event.inputs.mode == 'thesportsdb' || github.event.inputs.mode == 'all')) ||
+          github.event_name == 'schedule'
         env:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
-        run: node scripts/sync-bridge.js
+          THESPORTSDB_KEY: ${{ secrets.THESPORTSDB_KEY }}
+        run: node scripts/sync-thesportsdb.js
 
       - name: Run fixture sync (football-data.org)
         if: |
@@ -59,16 +59,9 @@ jobs:
 
       - name: Run odds sync
         if: |
-          (github.event_name == 'workflow_dispatch' && (github.event.inputs.mode == 'odds' || github.event.inputs.mode == 'all'))
+          (github.event_name == 'workflow_dispatch' && (github.event.inputs.mode == 'odds' || github.event.inputs.mode == 'all')) ||
+          github.event_name == 'schedule'
         env:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
           ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
         run: node scripts/sync-odds.js
-        
-       - name: Run TheSportsDB sync
-        if: |
-          (github.event_name == 'workflow_dispatch' && (github.event.inputs.mode == 'thesportsdb' || github.event.inputs.mode == 'all'))
-        env:
-          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
-          THESPORTSDB_KEY: ${{ secrets.THESPORTSDB_KEY }}
-        run: node scripts/sync-thesportsdb.js
