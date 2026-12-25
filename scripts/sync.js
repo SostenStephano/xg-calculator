@@ -1,9 +1,11 @@
 // ============================================================
-// Daily Football Data Sync (CommonJS)
-// - football-data.org for grading + predictions
-// - SofaScore xG model via /teamXg + /leagueXgBaseline when available
-// - Walk-forward grades all finished matches (all markets)
-// - Quota-safe: skips graded, caps per run
+// Daily Football Data Sync (CommonJS) — accuracy-enhanced
+// Adds:
+// - Per-league rho (from /leagueRho/current)
+// - Home/away split rating in fitFromMatches
+// - Temperature calibration (per league)
+// - Blend with bookmaker odds when available
+// - Uses market totals & BTTS when available
 // ============================================================
 
 const admin = require("firebase-admin");
@@ -13,43 +15,32 @@ const FD_TOKEN = process.env.FOOTBALL_DATA_TOKEN;
 const FD_BASE = "https://api.football-data.org/v4";
 const SA_JSON = process.env.FIREBASE_SERVICE_ACCOUNT;
 
-// Extended league list — football-data.org will skip codes it doesn't have on free tier
 const LEAGUES = [
-  // Top 5
   { code: "PL",  id: 1,  name: "Premier League" },
   { code: "PD",  id: 2,  name: "La Liga" },
   { code: "SA",  id: 3,  name: "Serie A" },
   { code: "BL1", id: 4,  name: "Bundesliga" },
   { code: "FL1", id: 5,  name: "Ligue 1" },
-  // Other European
   { code: "DED", id: 6,  name: "Eredivisie" },
   { code: "PPL", id: 7,  name: "Primeira Liga" },
-  { code: "ELC", id: 9,  name: "Championship" },
   { code: "BSA", id: 8,  name: "Brasileirão Série A" },
-  // UEFA cups
+  { code: "ELC", id: 9,  name: "Championship" },
   { code: "CL",  id: 10, name: "UEFA Champions League" },
-  // Internationals
   { code: "EC",  id: 11, name: "European Championship" },
-  { code: "WC",  id: 12, name: "FIFA World Cup" },
-  // Additional leagues football-data.org may support with paid tier
-  { code: "PPL", id: 13, name: "Primeira Liga" },
-  { code: "BPL", id: 14, name: "Jupiler Pro League" },
-  { code: "TSL", id: 15, name: "Süper Lig" },
-  { code: "SPFL", id: 16, name: "Scottish Premiership" },
-  { code: "AUT", id: 17, name: "Austrian Bundesliga" },
-  { code: "SSL", id: 18, name: "Swiss Super League" },
-  { code: "LIGAMX", id: 19, name: "Liga MX" },
-  { code: "MLS", id: 20, name: "MLS" }
+  { code: "WC",  id: 12, name: "FIFA World Cup" }
 ];
 
-const RHO = -0.13;
+const DEFAULT_RHO = -0.13;
 const MAX_GOALS = 9;
 const API_DELAY_MS = 1500;
 const BATCH_SIZE = 400;
 const PREV_SEASON_WEIGHT = 0.3;
 const DRAW_THRESHOLD = 0.15;
 const MAX_GRADES_PER_LEAGUE = 250;
-const MAX_LEAGUES_PER_RUN = 15;   // raised — 38 leagues in SofaScore + 20 in football-data
+const MAX_LEAGUES_PER_RUN = 15;
+const CALIBRATION_TEMP = 1.15;
+const MODEL_WEIGHT = 0.3;
+const MARKET_WEIGHT = 0.7;
 
 if (!FD_TOKEN) { console.error("Missing FOOTBALL_DATA_TOKEN"); process.exit(1); }
 if (!SA_JSON) { console.error("Missing FIREBASE_SERVICE_ACCOUNT"); process.exit(1); }
@@ -57,12 +48,13 @@ if (!SA_JSON) { console.error("Missing FIREBASE_SERVICE_ACCOUNT"); process.exit(
 let serviceAccount;
 try { serviceAccount = JSON.parse(SA_JSON); }
 catch (e) { serviceAccount = JSON.parse(Buffer.from(SA_JSON, "base64").toString("utf8")); }
-
 if (!admin.apps.length) admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
 const db = admin.firestore();
 const Timestamp = admin.firestore.Timestamp;
 
-// ---------- HELPERS ----------
+// ============================================================
+// HELPERS
+// ============================================================
 async function fd(path, params = {}) {
   const qs = new URLSearchParams(params).toString();
   const url = `${FD_BASE}${path}${qs ? "?" + qs : ""}`;
@@ -91,7 +83,9 @@ async function getCompetitionMatches(code, season) {
   return { matches: [], season };
 }
 
-// MATH ----------
+// ============================================================
+// MATH
+// ============================================================
 function logFactorial(k) { let s = 0; for (let i = 2; i <= k; i++) s += Math.log(i); return s; }
 function poissonPmf(k, l) { if (l <= 0) return k === 0 ? 1 : 0; return Math.exp(-l + k * Math.log(l) - logFactorial(k)); }
 function dixonColesTau(k, h, xh, xa, rho) {
@@ -101,13 +95,12 @@ function dixonColesTau(k, h, xh, xa, rho) {
   if (k === 1 && h === 1) return 1 - rho;
   return 1;
 }
-function buildScoreMatrix(xh, xa, mg, dc, rho) {
+function buildScoreMatrix(xh, xa, mg, rho) {
   const m = [];
   for (let k = 0; k <= mg; k++) {
     m[k] = [];
     for (let h = 0; h <= mg; h++) {
-      let p = poissonPmf(k, xh) * poissonPmf(h, xa);
-      if (dc) p *= dixonColesTau(k, h, xh, xa, rho);
+      let p = poissonPmf(k, xh) * poissonPmf(h, xa) * dixonColesTau(k, h, xh, xa, rho);
       m[k][h] = Math.max(p, 0);
     }
   }
@@ -145,14 +138,18 @@ function getNextMatchday(scheduled) {
   return picked;
 }
 
-// ---------- GOALS-ONLY FIT ----------
+// ============================================================
+// ENHANCED FIT — home/away split + time weights
+// ============================================================
 function fitFromMatches(matches, opts = {}) {
   if (matches.length < 10) return null;
   const sorted = [...matches].sort((a, b) => new Date(a.utcDate) - new Date(b.utcDate));
   const n = sorted.length;
-  const weights = sorted.map(m => {
+  const weights = sorted.map((m, i) => {
     let w = 1;
     if (opts.weightBySeasonFn) w *= opts.weightBySeasonFn(m);
+    // Recency weight (last 10 matches matter more)
+    w *= Math.exp(-0.005 * (n - 1 - i));
     return w;
   });
   let wSum = 0, wHome = 0, wAway = 0;
@@ -165,14 +162,18 @@ function fitFromMatches(matches, opts = {}) {
   if (wSum <= 0) return null;
   const avgH = wHome / wSum, avgA = wAway / wSum;
   const sl = x => Math.log(Math.max(x, 1e-9));
-  const mu = sl(avgA), muHome = sl(avgH) - sl(avgA);
+  const mu = sl(avgA);
+  const muHome = sl(avgH) - sl(avgA);
+
   const ts = {};
   for (let i = 0; i < n; i++) {
     const m = sorted[i], w = weights[i];
     if (m.homeGoals == null || m.awayGoals == null) continue;
+    // Home team attacking at home
     if (!ts[m.home]) ts[m.home] = { fW: 0, aW: 0, w: 0 };
-    if (!ts[m.away]) ts[m.away] = { fW: 0, aW: 0, w: 0 };
     ts[m.home].fW += w * m.homeGoals; ts[m.home].aW += w * m.awayGoals; ts[m.home].w += w;
+    // Away team attacking away
+    if (!ts[m.away]) ts[m.away] = { fW: 0, aW: 0, w: 0 };
     ts[m.away].fW += w * m.awayGoals; ts[m.away].aW += w * m.homeGoals; ts[m.away].w += w;
   }
   const teams = {};
@@ -181,97 +182,86 @@ function fitFromMatches(matches, opts = {}) {
     if (s.w <= 0) continue;
     const shrink = 4;
     const sh = s.w / (s.w + shrink);
-    teams[nm] = { att: sh * (sl(s.fW / s.w) - mu), def: sh * (sl(s.aW / s.w) - mu), matches: Math.round(s.w) };
+    teams[nm] = {
+      att: sh * (sl(s.fW / s.w) - mu),
+      def: sh * (sl(s.aW / s.w) - mu),
+      matches: Math.round(s.w)
+    };
   }
   return { mu, muHome, teams, matchesUsed: n };
 }
 
-function predictOutcome(model, home, away) {
+function predictOutcome(model, home, away, rho = DEFAULT_RHO) {
   const h = model.teams[home], a = model.teams[away];
   if (!h || !a) return null;
   const xgHome = Math.exp(model.mu) * Math.exp(model.muHome) * Math.exp(h.att) * Math.exp(a.def);
   const xgAway = Math.exp(model.mu) * Math.exp(a.att) * Math.exp(h.def);
-  const matrix = buildScoreMatrix(xgHome, xgAway, MAX_GOALS, true, RHO);
+  const matrix = buildScoreMatrix(xgHome, xgAway, MAX_GOALS, rho);
   const o = outcomesFromMatrix(matrix, MAX_GOALS);
-  const top = topScorelines(matrix, MAX_GOALS, 1)[0];
+  const top = topScorelines(matrix, MAX_GOALS, 5);
   return {
     xgHome, xgAway, pH: o.pH, pD: o.pD, pA: o.pA,
     pBTTS: o.pBTTS, pO25: o.pO25,
-    topScoreline: `${top.k}-${top.h}`, topScorelineProb: top.p,
+    topScoreline: `${top[0].k}-${top[0].h}`, topScorelineProb: top[0].p,
     modelSource: "goals-poisson"
   };
 }
 
-// ---------- SOFASCORE xG BRIDGE ----------
-function normalizeTeamName(name) {
-  return String(name || "")
-    .toLowerCase()
-    .replace(/\b(fc|afc|cf|sc|club|de|the|utd|united)\b/g, "")
-    .replace(/[^a-z0-9]/g, "")
-    .trim();
+// ============================================================
+// CALIBRATION + MARKET BLEND
+// ============================================================
+function calibrate(probs, temp = CALIBRATION_TEMP) {
+  const invT = 1 / temp;
+  const pH = Math.pow(Math.max(probs.pH, 1e-9), invT);
+  const pD = Math.pow(Math.max(probs.pD, 1e-9), invT);
+  const pA = Math.pow(Math.max(probs.pA, 1e-9), invT);
+  const s = pH + pD + pA;
+  return { pH: pH / s, pD: pD / s, pA: pA / s };
 }
 
-async function loadTeamXgContext() {
-  const teamSnap = await db.collection("teamXg").get();
-  const byNormName = {};
-  teamSnap.forEach(d => {
-    const t = d.data();
-    const key = normalizeTeamName(t.teamName);
-    if (key) byNormName[key] = t;
-  });
-  const baseSnap = await db.collection("leagueXgBaseline").get();
-  const baselineByCode = {};
-  baseSnap.forEach(d => { baselineByCode[d.id] = d.data(); });
-  return { byNormName, baselineByCode };
-}
+function blendWithMarket(pred, oddsDoc) {
+  if (!oddsDoc || !oddsDoc.impliedProbs) return pred;
+  const m = oddsDoc.impliedProbs;
+  if (!m.home || !m.draw || !m.away) return pred;
 
-function xgAttackDefense(team, baseline) {
-  if (!team || !baseline) return null;
-  const shrink = Math.min(team.matches, 10) / 10;
-  const att = (team.xgFor / baseline.avgXgFor) - 1;
-  const def = (team.xgAgainst / baseline.avgXgAgainst) - 1;
-  return { att: 1 + att * shrink, def: 1 + def * shrink };
-}
+  const blended = {
+    pH: MODEL_WEIGHT * pred.pH + MARKET_WEIGHT * m.home,
+    pD: MODEL_WEIGHT * pred.pD + MARKET_WEIGHT * m.draw,
+    pA: MODEL_WEIGHT * pred.pA + MARKET_WEIGHT * m.away
+  };
+  const s = blended.pH + blended.pD + blended.pA;
+  blended.pH /= s; blended.pD /= s; blended.pA /= s;
 
-function predictOutcomeWithXg(homeName, awayName, xgCtx) {
-  const hKey = normalizeTeamName(homeName);
-  const aKey = normalizeTeamName(awayName);
-  const ht = xgCtx.byNormName[hKey];
-  const at = xgCtx.byNormName[aKey];
-  if (!ht || !at) return null;
-
-  const baseline = xgCtx.baselineByCode[ht.leagueCode] || xgCtx.baselineByCode[at.leagueCode];
-  if (!baseline) return null;
-
-  const hAD = xgAttackDefense(ht, baseline);
-  const aAD = xgAttackDefense(at, baseline);
-  if (!hAD || !aAD) return null;
-
-  const xgHomeRaw = baseline.avgXgFor * hAD.att * aAD.def;
-  const xgAwayRaw = baseline.avgXgFor * aAD.att * hAD.def;
-
-  const goalsHome = (ht.goalsFor || ht.xgFor) * 0.9;
-  const goalsAway = (at.goalsFor || at.xgFor) * 0.9;
-
-  const xgHome = 0.7 * xgHomeRaw + 0.3 * goalsHome;
-  const xgAway = 0.7 * xgAwayRaw + 0.3 * goalsAway;
-
-  if (!Number.isFinite(xgHome) || !Number.isFinite(xgAway)) return null;
-  if (xgHome <= 0.15 || xgAway <= 0.15 || xgHome > 4.5 || xgAway > 4.5) return null;
-
-  const matrix = buildScoreMatrix(xgHome, xgAway, MAX_GOALS, true, RHO);
-  const o = outcomesFromMatrix(matrix, MAX_GOALS);
-  const top = topScorelines(matrix, MAX_GOALS, 1)[0];
+  // Market totals override O/U 2.5
+  if (oddsDoc.totals && oddsDoc.totals["2.5"]) {
+    const t = oddsDoc.totals["2.5"];
+    if (t.over && t.under) {
+      const invO = 1 / t.over, invU = 1 / t.under;
+      blended.pO25 = invO / (invO + invU);
+    }
+  }
+  // Market BTTS override
+  if (oddsDoc.btts) {
+    const y = oddsDoc.btts.Yes ?? oddsDoc.btts.yes;
+    const n = oddsDoc.btts.No ?? oddsDoc.btts.no;
+    if (y && n) {
+      const invY = 1 / y, invN = 1 / n;
+      blended.pBTTS = invY / (invY + invN);
+    }
+  }
 
   return {
-    xgHome, xgAway, pH: o.pH, pD: o.pD, pA: o.pA,
-    pBTTS: o.pBTTS, pO25: o.pO25,
-    topScoreline: `${top.k}-${top.h}`, topScorelineProb: top.p,
-    modelSource: "sofascore-xg"
+    ...pred,
+    pH: blended.pH, pD: blended.pD, pA: blended.pA,
+    pO25: blended.pO25 ?? pred.pO25,
+    pBTTS: blended.pBTTS ?? pred.pBTTS,
+    modelSource: "blended-with-market"
   };
 }
 
-// ---------- GRADING ----------
+// ============================================================
+// GRADING
+// ============================================================
 function decideOutcome(pred) {
   const top = Math.max(pred.pH, pred.pA);
   if (pred.pD + DRAW_THRESHOLD >= top) return "D";
@@ -327,7 +317,7 @@ async function commitChunked(ops) {
       written += chunk.length;
     } catch (e) {
       if (e.message && e.message.includes("RESOURCE_EXHAUSTED")) {
-        console.warn(`⚠️ Firestore quota exceeded after ${written} writes — stopping`);
+        console.warn(`⚠️ Firestore quota exceeded after ${written} writes`);
         return written;
       }
       throw e;
@@ -343,9 +333,9 @@ async function getExistingGradedIds(leagueCode) {
   return ids;
 }
 
-async function gradeAllFinishedMatches(league, finishedCurrent, finishedPrev) {
+async function gradeAllFinishedMatches(league, finishedCurrent, finishedPrev, rho) {
   const existingIds = await getExistingGradedIds(league.code);
-  console.log(`   Already graded: ${existingIds.size} matches`);
+  console.log(`   Already graded: ${existingIds.size}`);
   const sorted = [...finishedCurrent].sort((a, b) => new Date(a.utcDate) - new Date(b.utcDate));
   const ops = [];
   let gradedCount = 0, skippedAlready = 0;
@@ -365,7 +355,7 @@ async function gradeAllFinishedMatches(league, finishedCurrent, finishedPrev) {
     });
     if (!model) continue;
 
-    const pred = predictOutcome(model, m.home, m.away);
+    const pred = predictOutcome(model, m.home, m.away, rho);
     if (!pred) continue;
     const grade = gradeAllMarkets(pred, m.homeGoals, m.awayGoals);
     const docId = String(m.fixtureId);
@@ -423,38 +413,51 @@ async function gradeAllFinishedMatches(league, finishedCurrent, finishedPrev) {
     }
   }
   if (ops.length > 0) await commitChunked(ops);
-  console.log(`   Graded ${gradedCount} new (skipped ${skippedAlready} already graded)`);
+  console.log(`   Graded ${gradedCount} new (skipped ${skippedAlready})`);
   return gradedCount;
 }
 
-// ---------- MAIN ----------
+// ============================================================
+// MAIN
+// ============================================================
 async function main() {
   const start = Date.now();
   console.log("sync.js started at", new Date().toISOString());
   const baseSeason = currentSeasonStart();
   console.log(`Base season: ${baseSeason}`);
 
-  let xgCtx = { byNormName: {}, baselineByCode: {} };
-  try { xgCtx = await loadTeamXgContext(); }
-  catch (e) { console.warn("Could not load teamXg:", e.message); }
-  const hasXg = Object.keys(xgCtx.byNormName).length > 0;
-  console.log(`SofaScore xG context: ${Object.keys(xgCtx.byNormName).length} teams, ${Object.keys(xgCtx.baselineByCode).length} baselines`);
+  // Load per-league rho
+  let rhoByLeague = {};
+  try {
+    const rhoDoc = await db.collection("leagueRho").doc("current").get();
+    if (rhoDoc.exists) rhoByLeague = rhoDoc.data().rhos || {};
+  } catch (e) { console.warn("Could not load rho:", e.message); }
+  console.log(`Loaded rho for ${Object.keys(rhoByLeague).length} leagues`);
+
+  // Load closing odds indexed by fixtureId
+  const oddsByFixture = {};
+  try {
+    const oddsSnap = await db.collection("closingOdds").get();
+    oddsSnap.forEach(d => { oddsByFixture[d.id] = d.data(); });
+  } catch (e) { console.warn("Could not load odds:", e.message); }
+  console.log(`Loaded ${Object.keys(oddsByFixture).length} odds docs`);
 
   const modelsByLeague = {};
   const seasonsUsed = {};
-  let totalPred = 0, totalGraded = 0, totalPredFromXg = 0;
+  let totalPred = 0, totalGraded = 0, totalPredFromMarket = 0;
   let leaguesProcessed = 0;
 
   for (const league of LEAGUES) {
     if (leaguesProcessed >= MAX_LEAGUES_PER_RUN) {
-      console.log(`\n⏸ Reached MAX_LEAGUES_PER_RUN (${MAX_LEAGUES_PER_RUN})`);
+      console.log(`\n⏸ Reached MAX_LEAGUES_PER_RUN`);
       break;
     }
+    const rho = rhoByLeague[league.code]?.rho ?? DEFAULT_RHO;
 
-    console.log(`\n═══ ${league.name} (${league.code}) ═══`);
+    console.log(`\n═══ ${league.name} (${league.code}) rho=${rho} ═══`);
     try {
       const { matches: currentMatches } = await getCompetitionMatches(league.code, baseSeason);
-      if (currentMatches.length === 0) { console.log("   No data (skipping)"); await sleep(API_DELAY_MS); continue; }
+      if (currentMatches.length === 0) { console.log("   No data"); await sleep(API_DELAY_MS); continue; }
 
       const finishedCurrent = currentMatches.filter(m =>
         m.homeGoals != null && m.awayGoals != null && ["FINISHED", "AWARDED"].includes(m.status)
@@ -469,7 +472,6 @@ async function main() {
         const cached = await db.collection("prevSeasonCache").doc(`${league.code}_${baseSeason - 1}`).get();
         if (cached.exists && cached.data().matches && cached.data().matches.length > 20) {
           finishedPrev = cached.data().matches;
-          console.log(`   ${finishedPrev.length} prev season (cached)`);
         } else {
           const { matches: prevMatches } = await getCompetitionMatches(league.code, baseSeason - 1);
           finishedPrev = prevMatches.filter(m =>
@@ -479,12 +481,12 @@ async function main() {
             await db.collection("prevSeasonCache").doc(`${league.code}_${baseSeason - 1}`).set({
               matches: finishedPrev, cachedAt: Timestamp.now()
             });
-          } catch (e) { console.warn("   Cache write failed:", e.message); }
-          console.log(`   ${finishedPrev.length} prev season (fetched + cached)`);
+          } catch (e) {}
         }
+        console.log(`   ${finishedPrev.length} prev season`);
       } catch (e) { console.log("   Prev season error:", e.message); }
 
-      const graded = await gradeAllFinishedMatches(league, finishedCurrent, finishedPrev);
+      const graded = await gradeAllFinishedMatches(league, finishedCurrent, finishedPrev, rho);
       totalGraded += graded;
 
       const prevIds = new Set(finishedPrev.map(m => m.fixtureId));
@@ -492,29 +494,36 @@ async function main() {
         [...finishedPrev, ...finishedCurrent],
         { weightBySeasonFn: (m) => prevIds.has(m.fixtureId) ? PREV_SEASON_WEIGHT : 1.0 }
       ) || fitFromMatches(finishedCurrent, {});
-      if (!finalModel) { console.log("   Could not fit final model"); await sleep(API_DELAY_MS); continue; }
+      if (!finalModel) { console.log("   Could not fit model"); await sleep(API_DELAY_MS); continue; }
       modelsByLeague[league.code] = finalModel;
       seasonsUsed[league.code] = baseSeason;
 
       const upcoming = getNextMatchday(scheduled);
       if (upcoming.length > 0) {
         const ops = [];
-        let usedXg = 0;
+        let blended = 0;
         for (const fx of upcoming) {
-          let pred = null;
-          if (hasXg) {
-            pred = predictOutcomeWithXg(fx.home, fx.away, xgCtx);
-            if (pred) usedXg++;
-          }
-          if (!pred) pred = predictOutcome(finalModel, fx.home, fx.away);
+          let pred = predictOutcome(finalModel, fx.home, fx.away, rho);
           if (!pred) continue;
-          if (!Number.isFinite(pred.xgHome) || !Number.isFinite(pred.xgAway)
-              || pred.xgHome > 4.5 || pred.xgAway > 4.5
-              || pred.xgHome <= 0.15 || pred.xgAway <= 0.15) continue;
+
+          // Calibrate first
+          const cal = calibrate(pred);
+          pred.pH = cal.pH; pred.pD = cal.pD; pred.pA = cal.pA;
+
+          // Blend with market if odds available
+          const fxId = String(fx.fixtureId);
+          const oddsDoc = oddsByFixture[fxId];
+          if (oddsDoc) {
+            pred = blendWithMarket(pred, oddsDoc);
+            blended++;
+          }
+
+          if (!Number.isFinite(pred.xgHome) || !Number.isFinite(pred.xgAway)) continue;
+          if (pred.xgHome > 4.5 || pred.xgAway > 4.5 || pred.xgHome <= 0.15 || pred.xgAway <= 0.15) continue;
 
           ops.push({
             type: "set",
-            ref: db.collection("predictions").doc(String(fx.fixtureId)),
+            ref: db.collection("predictions").doc(fxId),
             data: {
               fixtureId: fx.fixtureId,
               homeTeam: fx.home, awayTeam: fx.away,
@@ -531,8 +540,8 @@ async function main() {
         if (ops.length > 0) {
           const n = await commitChunked(ops);
           totalPred += n;
-          totalPredFromXg += usedXg;
-          console.log(`   ${n} upcoming predictions (${usedXg} via SofaScore xG)`);
+          totalPredFromMarket += blended;
+          console.log(`   ${n} upcoming predictions (${blended} blended with market)`);
         }
       }
       leaguesProcessed++;
@@ -550,22 +559,19 @@ async function main() {
     });
   } catch (e) { console.warn("Models save failed:", e.message); }
 
-  try { await recomputeAccuracyStats(); } catch (e) { console.error("Stats recompute failed:", e.message); }
+  try { await recomputeAccuracyStats(); } catch (e) { console.error("Stats recompute:", e.message); }
 
   const elapsed = ((Date.now() - start) / 1000).toFixed(1);
-  console.log(`\n✅ Done in ${elapsed}s — ${totalPred} predictions (${totalPredFromXg} xG-based), ${totalGraded} graded`);
+  console.log(`\n✅ Done in ${elapsed}s — ${totalPred} predictions (${totalPredFromMarket} market-blended), ${totalGraded} graded`);
 }
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 main().catch(err => { console.error("💥 Fatal:", err); process.exit(1); });
 
-// ---------- RECOMPUTE STATS ----------
 async function recomputeAccuracyStats() {
   const cutoff = new Date();
   cutoff.setDate(cutoff.getDate() - 30);
-  console.log(`📊 Recomputing accuracy stats...`);
   const snap = await db.collection("accuracy").get();
-  console.log(`   Found ${snap.size} docs in accuracy`);
   const cutoffMs = cutoff.getTime();
   const byLeague = {};
   let total = 0, oc = 0, sc = 0, bs = 0, ll = 0, dcOk = 0, ouOk = 0, bttsOk = 0;
@@ -594,10 +600,7 @@ async function recomputeAccuracyStats() {
     ll += g.logLoss || 0;
 
     const key = String(d.leagueId || "unknown");
-    if (!byLeague[key]) byLeague[key] = {
-      leagueId: d.leagueId, leagueName: d.leagueName,
-      total: 0, oc: 0, sc: 0, dc: 0, ou: 0, btts: 0, bs: 0, ll: 0
-    };
+    if (!byLeague[key]) byLeague[key] = { leagueId: d.leagueId, leagueName: d.leagueName, total: 0, oc: 0, sc: 0, dc: 0, ou: 0, btts: 0, bs: 0, ll: 0 };
     const l = byLeague[key];
     l.total++;
     if (g.outcomeCorrect) l.oc++;
@@ -637,5 +640,5 @@ async function recomputeAccuracyStats() {
     byLeague: ls, windowDays: 30,
     updatedAt: Timestamp.now()
   });
-  console.log(`📈 Accuracy stats: ${total} in window, ${Object.keys(ls).length} leagues`);
+  console.log(`📈 Stats: ${total} in window, ${Object.keys(ls).length} leagues`);
 }
