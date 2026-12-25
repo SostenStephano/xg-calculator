@@ -1,7 +1,7 @@
 // ============================================================
 // TheSportsDB sync — 3 leagues (Belgian, Scottish, Greek)
-// Uses eventsseason.php to fetch whole season in 1 call
-// → ~15 finished + ~2 upcoming per league → Poisson works day 1
+// Uses eventsseason.php for history + eventsnextleague.php for upcoming
+// → ~15 finished + ~1 upcoming per league → Poisson works day 1
 // One league per run, cycle of 3 → refreshed every 45 min
 // ============================================================
 
@@ -23,7 +23,6 @@ if (!admin.apps.length) admin.initializeApp({ credential: admin.credential.cert(
 const db = admin.firestore();
 const Timestamp = admin.firestore.Timestamp;
 
-// 3 leagues verified from all_leagues.php
 const TARGET_LEAGUES = [
   { code: "BPL",  id: "4338", name: "Belgian Pro League",      frag: "belgian" },
   { code: "SPFL", id: "4330", name: "Scottish Premier League", frag: "scottish" },
@@ -116,7 +115,7 @@ function predictFromModel(model, home, away) {
 }
 
 // ============================================================
-// TheSportsDB API
+// API helpers
 // ============================================================
 async function api(path) {
   const url = `${TSDB_BASE}/${TSDB_KEY}/${path}`;
@@ -137,7 +136,6 @@ function normalizeEvent(e, league) {
   const away = e.strAwayTeam;
   if (!home || !away) return null;
 
-  // Validate league name fragment — filter mis-matched events
   if (e.strLeague && league.frag) {
     if (!e.strLeague.toLowerCase().includes(league.frag)) return null;
   }
@@ -174,10 +172,23 @@ async function fetchSeason(league, season) {
     const data = await api(`eventsseason.php?id=${league.id}&s=${season}`);
     const raw = data.events || [];
     const valid = raw.map(e => normalizeEvent(e, league)).filter(Boolean);
-    console.log(`   fetched ${raw.length} raw, ${valid.length} valid`);
+    console.log(`   season: ${raw.length} raw, ${valid.length} valid`);
     return valid;
   } catch (e) {
     console.warn(`   season failed: ${e.message}`);
+    return [];
+  }
+}
+
+async function fetchNext(league) {
+  try {
+    const data = await api(`eventsnextleague.php?id=${league.id}`);
+    const raw = data.events || [];
+    const valid = raw.map(e => normalizeEvent(e, league)).filter(Boolean);
+    console.log(`   next: ${raw.length} raw, ${valid.length} valid`);
+    return valid;
+  } catch (e) {
+    console.warn(`   next failed: ${e.message}`);
     return [];
   }
 }
@@ -217,12 +228,21 @@ async function main() {
   console.log(`\n═══ Processing: ${league.name} (${league.code}, id=${league.id}) ═══`);
   console.log(`   season: ${season}`);
 
-  // Fetch whole season in 1 call
-  const allEvents = await fetchSeason(league, season);
-  const finished = allEvents.filter(m => m.status === "FINISHED");
-  const upcoming = allEvents.filter(m => m.status === "SCHEDULED");
+  // Fetch season history + upcoming in two calls
+  const seasonEvents = await fetchSeason(league, season);
+  await new Promise(r => setTimeout(r, 3000));
+  const nextEvents = await fetchNext(league);
+
+  const finished = seasonEvents.filter(m => m.status === "FINISHED");
+  // Merge upcoming from both sources (dedupe by fixtureId)
+  const upcomingMap = new Map();
+  for (const m of seasonEvents.filter(m => m.status === "SCHEDULED")) upcomingMap.set(m.fixtureId, m);
+  for (const m of nextEvents) upcomingMap.set(m.fixtureId, m);
+  const upcoming = Array.from(upcomingMap.values());
+
   console.log(`   finished: ${finished.length}, upcoming: ${upcoming.length}`);
 
+  const allEvents = [...finished, ...upcoming];
   if (allEvents.length === 0) {
     console.log(`   ⚠️ No events returned`);
     await markLeagueDone(league);
@@ -238,7 +258,7 @@ async function main() {
   }
   await batch.commit();
 
-  // Fit + predict — use the `finished` array directly
+  // Fit + predict
   if (finished.length >= MIN_MATCHES_FOR_MODEL && upcoming.length > 0) {
     const model = fitFromMatches(finished);
     if (model) {
