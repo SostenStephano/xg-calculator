@@ -23,7 +23,21 @@ function toDate(k) {
 }
 function fmtDate(d) { return d.toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short" }); }
 function fmtTime(d) { return d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" }); }
-function selectionLabel(s) { return s === "1" ? "Home Win" : s === "X" ? "Draw" : s === "2" ? "Away Win" : s; }
+function selectionLabel(s) {
+  switch (s) {
+    case "1": return "Home Win";
+    case "X": return "Draw";
+    case "2": return "Away Win";
+    case "1X": return "Home or Draw";
+    case "X2": return "Draw or Away";
+    case "12": return "Home or Away";
+    case "O25": return "Over 2.5";
+    case "U25": return "Under 2.5";
+    case "BTTS_Y": return "BTTS Yes";
+    case "BTTS_N": return "BTTS No";
+    default: return s;
+  }
+}
 
 // ---------- Listeners ----------
 const slipsQuery = query(collection(db, "virtualBets"), orderBy("placedAt", "desc"), limit(100));

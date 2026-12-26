@@ -1,12 +1,10 @@
 // ============================================================
 // Virtual Bets — per-league 3-leg slips
-// For EACH league with 3+ upcoming predictions:
-//   - Picks top 3 best-odds selections (prob >= 0.55)
-//   - Combined odds must be >= 1.5
-//   - Virtual stake = 100 units per slip
-//   - One slip per league per cycle
-// Settles via /results (win if all 3 legs win)
-// Updates /virtualBetsStats/current for global ROI
+// Each leg picks the highest-probability market from:
+//   1X2 · Double Chance · Over/Under 2.5 · BTTS
+// Combined odds must be ≥ 1.5
+// Virtual stake = 100 per slip, one slip per league per cycle
+// Settles via /results, updates /virtualBetsStats/current
 // ============================================================
 
 const admin = require("firebase-admin");
@@ -20,12 +18,11 @@ if (!admin.apps.length) admin.initializeApp({ credential: admin.credential.cert(
 const db = admin.firestore();
 const Timestamp = admin.firestore.Timestamp;
 
-// ---- Config ----
 const MIN_COMBINED_ODDS = 1.5;
-const MIN_LEG_PROB = 0.55;          // skip low-confidence picks
+const MIN_LEG_PROB = 0.55;
 const LEGS_PER_SLIP = 3;
 const STAKE = 100;
-const MAX_ACTIVE_PER_LEAGUE = 1;    // 1 active slip per league at a time
+const MAX_ACTIVE_PER_LEAGUE = 1;
 const MAX_LEAGUES_PER_CYCLE = 40;
 
 function oddsFromProb(p) { return 1 / Math.max(p, 0.001); }
@@ -36,16 +33,84 @@ function toDate(k) {
   return new Date(k);
 }
 
+// ============================================================
+// BEST PICK ACROSS ALL MARKETS
+// Returns the single highest-probability selection from
+// { 1X2 (1/X/2) · DC (1X/X2/12) · O/U 2.5 (O25/U25) · BTTS (Y/N) }
+// ============================================================
 function bestPick(p) {
   const pH = p.probHome || 0;
   const pD = p.probDraw || 0;
   const pA = p.probAway || 0;
   if (pH + pD + pA === 0) return null;
-  const top = Math.max(pH, pD, pA);
-  if (top < MIN_LEG_PROB) return null;
-  if (top === pH) return { market: "1X2", selection: "1", prob: pH, odds: oddsFromProb(pH) };
-  if (top === pD) return { market: "1X2", selection: "X", prob: pD, odds: oddsFromProb(pD) };
-  return { market: "1X2", selection: "2", prob: pA, odds: oddsFromProb(pA) };
+
+  const pO25 = p.pO25 != null ? p.pO25 : null;
+  const pBTTS = p.pBTTS != null ? p.pBTTS : null;
+
+  const candidates = [];
+
+  // 1X2
+  candidates.push({ market: "1X2", selection: "1", prob: pH });
+  candidates.push({ market: "1X2", selection: "X", prob: pD });
+  candidates.push({ market: "1X2", selection: "2", prob: pA });
+
+  // Double Chance
+  const dc1X = pH + pD;
+  const dcX2 = pD + pA;
+  const dc12 = pH + pA;
+  candidates.push({ market: "Double Chance", selection: "1X", prob: dc1X });
+  candidates.push({ market: "Double Chance", selection: "X2", prob: dcX2 });
+  candidates.push({ market: "Double Chance", selection: "12", prob: dc12 });
+
+  // Over/Under 2.5
+  if (pO25 != null) {
+    candidates.push({ market: "Over/Under", selection: "O25", prob: pO25 });
+    candidates.push({ market: "Over/Under", selection: "U25", prob: 1 - pO25 });
+  }
+
+  // BTTS
+  if (pBTTS != null) {
+    candidates.push({ market: "BTTS", selection: "BTTS_Y", prob: pBTTS });
+    candidates.push({ market: "BTTS", selection: "BTTS_N", prob: 1 - pBTTS });
+  }
+
+  // Filter by min prob, then pick highest probability
+  const valid = candidates.filter(c => c.prob >= MIN_LEG_PROB);
+  if (valid.length === 0) return null;
+
+  valid.sort((a, b) => b.prob - a.prob);
+  const best = valid[0];
+
+  return {
+    market: best.market,
+    selection: best.selection,
+    prob: best.prob,
+    odds: oddsFromProb(best.prob)
+  };
+}
+
+// ============================================================
+// SETTLE ONE LEG — evaluates actual result against leg selection
+// ============================================================
+function settleLeg(leg, res) {
+  const ah = res.homeGoals, aa = res.awayGoals;
+  const ao = outcomeOf(ah, aa);           // H / D / A
+  const total = ah + aa;
+  const btts = ah > 0 && aa > 0;
+
+  switch (leg.selection) {
+    case "1": return ao === "H";
+    case "X": return ao === "D";
+    case "2": return ao === "A";
+    case "1X": return ao === "H" || ao === "D";
+    case "X2": return ao === "A" || ao === "D";
+    case "12": return ao === "H" || ao === "A";
+    case "O25": return total > 2.5;
+    case "U25": return total < 2.5;
+    case "BTTS_Y": return btts;
+    case "BTTS_N": return !btts;
+    default: return false;
+  }
 }
 
 // ============================================================
@@ -55,7 +120,6 @@ async function pickSlipsPerLeague() {
   const now = Date.now();
   const predSnap = await db.collection("predictions").get();
 
-  // Group by league
   const byLeague = {};
   predSnap.forEach(d => {
     const p = d.data();
@@ -68,7 +132,6 @@ async function pickSlipsPerLeague() {
     byLeague[key].matches.push({ ...p, id: d.id, pick });
   });
 
-  // Existing active slips (to avoid duplicate placement for a league in same cycle)
   const activeSnap = await db.collection("virtualBets").where("status", "==", "pending").get();
   const activeByLeague = {};
   activeSnap.forEach(d => {
@@ -82,17 +145,26 @@ async function pickSlipsPerLeague() {
   for (const [key, group] of Object.entries(byLeague)) {
     if (leagueCount >= MAX_LEAGUES_PER_CYCLE) break;
     if ((activeByLeague[key] || 0) >= MAX_ACTIVE_PER_LEAGUE) continue;
-    if (group.matches.length < LEGS_PER_SLIP) continue;  // need 3 upcoming matches
+    if (group.matches.length < LEGS_PER_SLIP) continue;
 
-    // Sort by pick probability * odds descending (best EV per leg)
+    // Sort by probability * odds (EV) — higher = better leg
     const sorted = [...group.matches].sort((a, b) => {
       const aEV = a.pick.prob * a.pick.odds;
       const bEV = b.pick.prob * b.pick.odds;
       return bEV - aEV;
     });
 
-    // Take top 3
-    const legs = sorted.slice(0, LEGS_PER_SLIP);
+  // Pick 3 legs, at most 2 of the same market
+const legs = [];
+const marketCounts = {};
+for (const m of sorted) {
+  if (legs.length >= LEGS_PER_SLIP) break;
+  const c = marketCounts[m.pick.market] || 0;
+  if (c >= 2) continue;
+  legs.push(m);
+  marketCounts[m.pick.market] = c + 1;
+}
+if (legs.length < LEGS_PER_SLIP) continue;
     const combinedOdds = legs.reduce((prod, l) => prod * l.pick.odds, 1);
     const combinedProb = legs.reduce((prod, l) => prod * l.pick.prob, 1);
     if (combinedOdds < MIN_COMBINED_ODDS) continue;
@@ -148,12 +220,7 @@ async function settleFinishedSlips() {
       const res = resDoc.data();
       if (res.homeGoals == null || res.awayGoals == null) { allSettled = false; continue; }
 
-      const actualOutcome = outcomeOf(res.homeGoals, res.awayGoals);
-      let legWon = false;
-      if (leg.selection === "1") legWon = actualOutcome === "H";
-      else if (leg.selection === "X") legWon = actualOutcome === "D";
-      else if (leg.selection === "2") legWon = actualOutcome === "A";
-
+      const legWon = settleLeg(leg, res);
       leg.settled = true;
       leg.won = legWon;
       leg.actualScore = `${res.homeGoals}-${res.awayGoals}`;
@@ -228,7 +295,8 @@ async function main() {
 
   for (const slip of slipsToPlace) {
     await db.collection("virtualBets").add(slip);
-    console.log(`✅ [${slip.leagueName}] ${slip.legs[0].homeTeam} vs ${slip.legs[0].awayTeam} + ${slip.legs[1].homeTeam} vs ${slip.legs[1].awayTeam} + ${slip.legs[2].homeTeam} vs ${slip.legs[2].awayTeam}`);
+    const legLabels = slip.legs.map(l => `${l.homeTeam} v ${l.awayTeam} (${l.market}: ${l.selection})`).join(" + ");
+    console.log(`✅ [${slip.leagueName}] ${legLabels}`);
     console.log(`   Odds: ${slip.combinedOdds.toFixed(2)} · Prob: ${(slip.combinedProb * 100).toFixed(0)}% · Potential: ${slip.potentialWin.toFixed(0)}`);
   }
 
