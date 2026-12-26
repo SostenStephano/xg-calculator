@@ -1131,3 +1131,147 @@ select:focus { outline: none; border-color: #38bdf8; }
   margin-left: 6px;
   font-size: 1rem;
 }
+.acc-league-block {
+  margin-bottom: 20px;
+}
+
+.acc-league-title {
+  font-size: 0.95rem;
+  font-weight: 700;
+  color: #cbd5e1;
+  margin-bottom: 10px;
+  padding-left: 4px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.acc-league-count {
+  background: #38bdf8;
+  color: #0f172a;
+  border-radius: 10px;
+  padding: 1px 8px;
+  font-size: 0.7rem;
+  font-weight: 700;
+}
+/* ============================================================
+   Virtual bets — hero balance card
+   ============================================================ */
+.acc-hero {
+  background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%);
+  border: 1px solid #334155;
+  border-radius: 14px;
+  padding: 18px;
+  margin-bottom: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.acc-hero-balance {
+  text-align: center;
+  padding: 12px 0;
+  border-bottom: 1px solid #334155;
+}
+
+.acc-hero-balance-label {
+  font-size: 0.72rem;
+  color: #64748b;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  margin-bottom: 6px;
+}
+
+.acc-hero-balance-val {
+  font-size: 2.4rem;
+  font-weight: 800;
+  font-family: 'Courier New', monospace;
+  color: #f1f5f9;
+  line-height: 1.1;
+}
+
+.acc-hero-balance-sub {
+  font-size: 0.78rem;
+  color: #94a3b8;
+  margin-top: 6px;
+}
+
+.acc-hero-delta {
+  font-weight: 700;
+  font-family: 'Courier New', monospace;
+  padding: 2px 8px;
+  border-radius: 6px;
+  margin-left: 4px;
+}
+
+.acc-hero-delta.profit {
+  background: #14532d;
+  color: #86efac;
+}
+
+.acc-hero-delta.loss {
+  background: #7f1d1d;
+  color: #fca5a5;
+}
+
+.acc-hero-delta.flat {
+  background: #334155;
+  color: #cbd5e1;
+}
+
+.acc-hero-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+}
+
+@media (max-width: 600px) {
+  .acc-hero-metrics { grid-template-columns: repeat(2, 1fr); }
+}
+
+.acc-hero-metric {
+  background: #0f172a;
+  border: 1px solid #334155;
+  border-radius: 10px;
+  padding: 10px 8px;
+  text-align: center;
+}
+
+.acc-hero-metric-label {
+  font-size: 0.68rem;
+  color: #64748b;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  margin-bottom: 4px;
+}
+
+.acc-hero-metric-val {
+  font-size: 1rem;
+  font-weight: 700;
+  font-family: 'Courier New', monospace;
+  color: #f1f5f9;
+}
+
+.acc-hero-metric-val.profit { color: #22c55e; }
+.acc-hero-metric-val.loss { color: #ef4444; }
+
+/* League grouping */
+.acc-league-block { margin-bottom: 20px; }
+.acc-league-title {
+  font-size: 0.95rem;
+  font-weight: 700;
+  color: #cbd5e1;
+  margin-bottom: 10px;
+  padding-left: 4px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.acc-league-count {
+  background: #38bdf8;
+  color: #0f172a;
+  border-radius: 10px;
+  padding: 1px 8px;
+  font-size: 0.7rem;
+  font-weight: 700;
+}

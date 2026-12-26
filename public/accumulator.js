@@ -1,8 +1,7 @@
 // ============================================================
-// Accumulator (Virtual Bets) — displays the auto-picked 2-leg slips
-// - Active slips: current 2-leg bets
-// - History: settled slips with W/L markers
-// - ROI stats: staked, returned, profit, win rate, streak
+// Accumulator page — per-league 3-leg virtual slips
+// Top hero: Balance · Net Profit · ROI · Win Rate
+// Grouped by league: active slips, then settled history
 // ============================================================
 
 import { db, collection, query, orderBy, limit, onSnapshot } from "./firebase-config.js";
@@ -10,34 +9,24 @@ import { db, collection, query, orderBy, limit, onSnapshot } from "./firebase-co
 let slipsCache = [];
 let statsCache = null;
 
+const STARTING_BALANCE = 10000;
+
 function escapeHtml(s) {
   return String(s == null ? "" : s)
     .replace(/&/g, "&amp;").replace(/</g, "&lt;")
     .replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
-
 function toDate(k) {
   if (!k) return new Date(0);
   if (typeof k.toDate === "function") return k.toDate();
   return new Date(k);
 }
-
-function fmtDate(d) {
-  return d.toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short" });
-}
-function fmtTime(d) {
-  return d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
-}
-
-function selectionLabel(s) {
-  if (s === "1") return "Home Win";
-  if (s === "X") return "Draw";
-  if (s === "2") return "Away Win";
-  return s;
-}
+function fmtDate(d) { return d.toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short" }); }
+function fmtTime(d) { return d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" }); }
+function selectionLabel(s) { return s === "1" ? "Home Win" : s === "X" ? "Draw" : s === "2" ? "Away Win" : s; }
 
 // ---------- Listeners ----------
-const slipsQuery = query(collection(db, "virtualBets"), orderBy("placedAt", "desc"), limit(50));
+const slipsQuery = query(collection(db, "virtualBets"), orderBy("placedAt", "desc"), limit(100));
 onSnapshot(slipsQuery, snap => {
   slipsCache = [];
   snap.forEach(d => slipsCache.push({ id: d.id, ...d.data() }));
@@ -51,76 +40,124 @@ onSnapshot(db.collection("virtualBetsStats").doc("current"), docSnap => {
 
 // ---------- Render ----------
 function renderAccumulator() {
+  const hero = document.getElementById("accHero");
   const summary = document.getElementById("accSummary");
   const slipEl = document.getElementById("accSlip");
   const historyEl = document.getElementById("accHistory");
   const emptyEl = document.getElementById("accEmpty");
-  if (!summary || !slipEl || !historyEl || !emptyEl) return;
+  if (!hero || !summary || !slipEl || !historyEl || !emptyEl) return;
 
-  // ---- Stats summary ----
-  if (statsCache) {
-    const s = statsCache;
-    summary.innerHTML = `
-      <div class="acc-stat">
-        <div class="acc-stat-label">Settled</div>
-        <div class="acc-stat-value">${s.totalSettled || 0}</div>
+  const s = statsCache || {};
+  const netProfit = s.netProfit || 0;
+  const balance = STARTING_BALANCE + netProfit;
+  const roi = s.roiPercent || 0;
+  const winRate = s.winRate || 0;
+  const total = s.totalSettled || 0;
+  const wins = s.wins || 0;
+  const losses = s.losses || 0;
+  const staked = s.totalStaked || 0;
+  const returned = s.totalReturned || 0;
+
+  // ---- HERO BALANCE ----
+  const profitClass = netProfit > 0 ? "profit" : netProfit < 0 ? "loss" : "flat";
+  hero.innerHTML = `
+    <div class="acc-hero-balance">
+      <div class="acc-hero-balance-label">Balance</div>
+      <div class="acc-hero-balance-val">${balance.toFixed(0)}</div>
+      <div class="acc-hero-balance-sub">
+        Start ${STARTING_BALANCE} · Profit
+        <span class="acc-hero-delta ${profitClass}">
+          ${netProfit >= 0 ? "+" : ""}${netProfit.toFixed(0)}
+        </span>
       </div>
-      <div class="acc-stat">
-        <div class="acc-stat-label">Wins</div>
-        <div class="acc-stat-value" style="color:#22c55e;">${s.wins || 0}</div>
-      </div>
-      <div class="acc-stat">
-        <div class="acc-stat-label">Losses</div>
-        <div class="acc-stat-value" style="color:#ef4444;">${s.losses || 0}</div>
-      </div>
-      <div class="acc-stat">
-        <div class="acc-stat-label">Staked</div>
-        <div class="acc-stat-value">${(s.totalStaked || 0).toFixed(0)}</div>
-      </div>
-      <div class="acc-stat">
-        <div class="acc-stat-label">Net Profit</div>
-        <div class="acc-stat-value" style="color:${(s.netProfit || 0) >= 0 ? '#22c55e' : '#ef4444'};">
-          ${(s.netProfit || 0) >= 0 ? "+" : ""}${(s.netProfit || 0).toFixed(0)}
+    </div>
+    <div class="acc-hero-metrics">
+      <div class="acc-hero-metric">
+        <div class="acc-hero-metric-label">ROI</div>
+        <div class="acc-hero-metric-val ${profitClass}">
+          ${roi >= 0 ? "+" : ""}${roi.toFixed(1)}%
         </div>
       </div>
-      <div class="acc-stat">
-        <div class="acc-stat-label">ROI</div>
-        <div class="acc-stat-value" style="color:${(s.roiPercent || 0) >= 0 ? '#22c55e' : '#ef4444'};">
-          ${(s.roiPercent || 0) >= 0 ? "+" : ""}${(s.roiPercent || 0).toFixed(1)}%
+      <div class="acc-hero-metric">
+        <div class="acc-hero-metric-label">Win Rate</div>
+        <div class="acc-hero-metric-val">
+          ${winRate.toFixed(1)}%
         </div>
       </div>
-      <div class="acc-stat">
-        <div class="acc-stat-label">Win Rate</div>
-        <div class="acc-stat-value">${(s.winRate || 0).toFixed(1)}%</div>
+      <div class="acc-hero-metric">
+        <div class="acc-hero-metric-label">Record</div>
+        <div class="acc-hero-metric-val">
+          <span style="color:#22c55e;">${wins}</span> /
+          <span style="color:#ef4444;">${losses}</span>
+        </div>
       </div>
-      <div class="acc-stat">
-        <div class="acc-stat-label">Streak</div>
-        <div class="acc-stat-value">${s.streakType === "W" ? "🔥" : s.streakType === "L" ? "❄️" : "—"} ${s.currentStreak || 0}</div>
+      <div class="acc-hero-metric">
+        <div class="acc-hero-metric-label">Staked</div>
+        <div class="acc-hero-metric-val">${staked.toFixed(0)}</div>
       </div>
-    `;
-  } else {
-    summary.innerHTML = "";
-  }
+      <div class="acc-hero-metric">
+        <div class="acc-hero-metric-label">Returned</div>
+        <div class="acc-hero-metric-val">${returned.toFixed(0)}</div>
+      </div>
+      <div class="acc-hero-metric">
+        <div class="acc-hero-metric-label">Streak</div>
+        <div class="acc-hero-metric-val">
+          ${s.streakType === "W" ? "🔥" : s.streakType === "L" ? "❄️" : "—"} ${s.currentStreak || 0}
+        </div>
+      </div>
+    </div>
+  `;
 
-  // ---- Active slip ----
-  const active = slipsCache.filter(s => s.status === "pending");
-  const history = slipsCache.filter(s => s.status !== "pending");
+  // ---- Compact summary row (optional — kept for skimming) ----
+  summary.innerHTML = `
+    <div class="acc-stat">
+      <div class="acc-stat-label">Settled</div>
+      <div class="acc-stat-value">${total}</div>
+    </div>
+    <div class="acc-stat">
+      <div class="acc-stat-label">Wins</div>
+      <div class="acc-stat-value" style="color:#22c55e;">${wins}</div>
+    </div>
+    <div class="acc-stat">
+      <div class="acc-stat-label">Losses</div>
+      <div class="acc-stat-value" style="color:#ef4444;">${losses}</div>
+    </div>
+    <div class="acc-stat">
+      <div class="acc-stat-label">Pending</div>
+      <div class="acc-stat-value" style="color:#fbbf24;">${slipsCache.filter(x => x.status === "pending").length}</div>
+    </div>
+  `;
+
+  const active = slipsCache.filter(x => x.status === "pending");
+  const history = slipsCache.filter(x => x.status !== "pending");
 
   if (active.length === 0 && history.length === 0) {
     slipEl.innerHTML = "";
     historyEl.innerHTML = "";
     emptyEl.classList.remove("hidden");
-    emptyEl.textContent = "No virtual bets placed yet. The system will place a 2-leg slip automatically once there are enough upcoming matches with combined odds ≥ 1.5.";
+    emptyEl.textContent = "No virtual bets yet. The system places 3-leg slips per league automatically once predictions exist.";
     return;
   }
-
   emptyEl.classList.add("hidden");
 
-  // Active slips
-  slipEl.innerHTML = active.map(s => renderSlip(s, false)).join("");
+  slipEl.innerHTML = groupByLeagueHtml(active, false);
+  historyEl.innerHTML = groupByLeagueHtml(history.slice(0, 30), true);
+}
 
-  // History
-  historyEl.innerHTML = history.slice(0, 10).map(s => renderSlip(s, true)).join("");
+function groupByLeagueHtml(slips, settled) {
+  if (slips.length === 0) return '<div class="empty-msg" style="font-size:0.85rem;">None</div>';
+  const byLeague = {};
+  for (const s of slips) {
+    const k = s.leagueName || s.leagueCode || "Unknown";
+    (byLeague[k] = byLeague[k] || []).push(s);
+  }
+  const leagueNames = Object.keys(byLeague).sort();
+  return leagueNames.map(league => `
+    <div class="acc-league-block">
+      <div class="acc-league-title">🏆 ${escapeHtml(league)} <span class="acc-league-count">${byLeague[league].length}</span></div>
+      ${byLeague[league].map(slip => renderSlip(slip, settled)).join("")}
+    </div>
+  `).join("");
 }
 
 function renderSlip(slip, settled) {
