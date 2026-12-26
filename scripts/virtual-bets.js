@@ -1,10 +1,10 @@
 // ============================================================
 // Virtual Bets — per-league 3-leg slips
-// Each leg picks the highest-probability market from:
-//   1X2 · Double Chance · Over/Under 2.5 · BTTS
-// Combined odds must be ≥ 1.5
-// Virtual stake = 100 per slip, one slip per league per cycle
-// Settles via /results, updates /virtualBetsStats/current
+// Legs pick from 1X2 / Double Chance / Over/Under 2.5 / BTTS
+// Combined odds must be >= 1.5
+// Virtual stake = 100 per slip · one active slip per league
+// Settles via /results · updates /virtualBetsStats/current
+// Verbose logs for diagnosing empty picks
 // ============================================================
 
 const admin = require("firebase-admin");
@@ -34,9 +34,7 @@ function toDate(k) {
 }
 
 // ============================================================
-// BEST PICK ACROSS ALL MARKETS
-// Returns the single highest-probability selection from
-// { 1X2 (1/X/2) · DC (1X/X2/12) · O/U 2.5 (O25/U25) · BTTS (Y/N) }
+// BEST PICK ACROSS MARKETS
 // ============================================================
 function bestPick(p) {
   const pH = p.probHome || 0;
@@ -47,40 +45,27 @@ function bestPick(p) {
   const pO25 = p.pO25 != null ? p.pO25 : null;
   const pBTTS = p.pBTTS != null ? p.pBTTS : null;
 
-  const candidates = [];
-
-  // 1X2
-  candidates.push({ market: "1X2", selection: "1", prob: pH });
-  candidates.push({ market: "1X2", selection: "X", prob: pD });
-  candidates.push({ market: "1X2", selection: "2", prob: pA });
-
-  // Double Chance
-  const dc1X = pH + pD;
-  const dcX2 = pD + pA;
-  const dc12 = pH + pA;
-  candidates.push({ market: "Double Chance", selection: "1X", prob: dc1X });
-  candidates.push({ market: "Double Chance", selection: "X2", prob: dcX2 });
-  candidates.push({ market: "Double Chance", selection: "12", prob: dc12 });
-
-  // Over/Under 2.5
+  const candidates = [
+    { market: "1X2", selection: "1", prob: pH },
+    { market: "1X2", selection: "X", prob: pD },
+    { market: "1X2", selection: "2", prob: pA },
+    { market: "Double Chance", selection: "1X", prob: pH + pD },
+    { market: "Double Chance", selection: "X2", prob: pD + pA },
+    { market: "Double Chance", selection: "12", prob: pH + pA }
+  ];
   if (pO25 != null) {
     candidates.push({ market: "Over/Under", selection: "O25", prob: pO25 });
     candidates.push({ market: "Over/Under", selection: "U25", prob: 1 - pO25 });
   }
-
-  // BTTS
   if (pBTTS != null) {
     candidates.push({ market: "BTTS", selection: "BTTS_Y", prob: pBTTS });
     candidates.push({ market: "BTTS", selection: "BTTS_N", prob: 1 - pBTTS });
   }
 
-  // Filter by min prob, then pick highest probability
   const valid = candidates.filter(c => c.prob >= MIN_LEG_PROB);
   if (valid.length === 0) return null;
-
   valid.sort((a, b) => b.prob - a.prob);
   const best = valid[0];
-
   return {
     market: best.market,
     selection: best.selection,
@@ -90,11 +75,11 @@ function bestPick(p) {
 }
 
 // ============================================================
-// SETTLE ONE LEG — evaluates actual result against leg selection
+// SETTLE ONE LEG — evaluates actual result vs leg selection
 // ============================================================
 function settleLeg(leg, res) {
   const ah = res.homeGoals, aa = res.awayGoals;
-  const ao = outcomeOf(ah, aa);           // H / D / A
+  const ao = outcomeOf(ah, aa);
   const total = ah + aa;
   const btts = ah > 0 && aa > 0;
 
@@ -114,7 +99,7 @@ function settleLeg(leg, res) {
 }
 
 // ============================================================
-// PICK SLIPS — one per league
+// PICK SLIPS — one per league, with diagnostics
 // ============================================================
 async function pickSlipsPerLeague() {
   const now = Date.now();
@@ -124,13 +109,22 @@ async function pickSlipsPerLeague() {
   predSnap.forEach(d => {
     const p = d.data();
     const t = toDate(p.kickoff).getTime();
-    if (t < now) return;
+    if (t < now) return;  // skip past matches
     const pick = bestPick(p);
-    if (!pick) return;
+    if (!pick) return;    // skip low-probability matches
     const key = p.leagueCode || p.leagueName || "unknown";
     if (!byLeague[key]) byLeague[key] = { leagueCode: p.leagueCode, leagueName: p.leagueName, matches: [] };
     byLeague[key].matches.push({ ...p, id: d.id, pick });
   });
+
+  console.log(`\n📋 Leagues with qualifying upcoming matches: ${Object.keys(byLeague).length}`);
+  console.log(`   Total predictions: ${predSnap.size}`);
+  console.log(`   Skip: past matches or picks with prob < ${MIN_LEG_PROB}\n`);
+
+  if (Object.keys(byLeague).length === 0) {
+    console.log(`   ⚠️ No qualifying matches — /predictions may be empty or all past\n`);
+    return [];
+  }
 
   const activeSnap = await db.collection("virtualBets").where("status", "==", "pending").get();
   const activeByLeague = {};
@@ -144,30 +138,34 @@ async function pickSlipsPerLeague() {
 
   for (const [key, group] of Object.entries(byLeague)) {
     if (leagueCount >= MAX_LEAGUES_PER_CYCLE) break;
-    if ((activeByLeague[key] || 0) >= MAX_ACTIVE_PER_LEAGUE) continue;
-    if (group.matches.length < LEGS_PER_SLIP) continue;
 
-    // Sort by probability * odds (EV) — higher = better leg
+    if ((activeByLeague[key] || 0) >= MAX_ACTIVE_PER_LEAGUE) {
+      console.log(`  ⏭  ${group.leagueName}: already has ${activeByLeague[key]} active slip`);
+      continue;
+    }
+
+    if (group.matches.length < LEGS_PER_SLIP) {
+      console.log(`  ❌ ${group.leagueName}: only ${group.matches.length} qualifying match${group.matches.length === 1 ? '' : 'es'} (need ${LEGS_PER_SLIP})`);
+      continue;
+    }
+
     const sorted = [...group.matches].sort((a, b) => {
       const aEV = a.pick.prob * a.pick.odds;
       const bEV = b.pick.prob * b.pick.odds;
       return bEV - aEV;
     });
 
-  // Pick 3 legs, at most 2 of the same market
-const legs = [];
-const marketCounts = {};
-for (const m of sorted) {
-  if (legs.length >= LEGS_PER_SLIP) break;
-  const c = marketCounts[m.pick.market] || 0;
-  if (c >= 2) continue;
-  legs.push(m);
-  marketCounts[m.pick.market] = c + 1;
-}
-if (legs.length < LEGS_PER_SLIP) continue;
+    const legs = sorted.slice(0, LEGS_PER_SLIP);
     const combinedOdds = legs.reduce((prod, l) => prod * l.pick.odds, 1);
     const combinedProb = legs.reduce((prod, l) => prod * l.pick.prob, 1);
-    if (combinedOdds < MIN_COMBINED_ODDS) continue;
+
+    if (combinedOdds < MIN_COMBINED_ODDS) {
+      console.log(`  ❌ ${group.leagueName}: combined odds ${combinedOdds.toFixed(2)} < ${MIN_COMBINED_ODDS}`);
+      continue;
+    }
+
+    console.log(`  ✅ ${group.leagueName}: ${legs.length} legs · odds ${combinedOdds.toFixed(2)} · prob ${(combinedProb * 100).toFixed(0)}%`);
+    legs.forEach(l => console.log(`      • ${l.homeTeam} v ${l.awayTeam} → ${l.pick.market}: ${l.pick.selection} @ ${l.pick.odds.toFixed(2)}`));
 
     slipsToPlace.push({
       leagueCode: group.leagueCode,
@@ -210,8 +208,7 @@ async function settleFinishedSlips() {
 
   for (const docSnap of slipSnap.docs) {
     const slip = docSnap.data();
-    let allSettled = true;
-    let allWon = true;
+    let allSettled = true, allWon = true;
 
     for (const leg of slip.legs) {
       if (leg.settled) continue;
@@ -280,7 +277,7 @@ async function updateRoiStats() {
     byLeague,
     updatedAt: Timestamp.now()
   });
-  console.log(`ROI: ${roi.toFixed(2)}% · ${wins}/${total} won · Profit ${profit.toFixed(0)}`);
+  console.log(`\nROI: ${roi.toFixed(2)}% · ${wins}/${total} won · Profit ${profit.toFixed(0)}`);
 }
 
 // ============================================================
@@ -291,13 +288,11 @@ async function main() {
   await settleFinishedSlips();
 
   const slipsToPlace = await pickSlipsPerLeague();
-  console.log(`Slips to place: ${slipsToPlace.length}`);
+  console.log(`\nSlips to place: ${slipsToPlace.length}`);
 
   for (const slip of slipsToPlace) {
     await db.collection("virtualBets").add(slip);
-    const legLabels = slip.legs.map(l => `${l.homeTeam} v ${l.awayTeam} (${l.market}: ${l.selection})`).join(" + ");
-    console.log(`✅ [${slip.leagueName}] ${legLabels}`);
-    console.log(`   Odds: ${slip.combinedOdds.toFixed(2)} · Prob: ${(slip.combinedProb * 100).toFixed(0)}% · Potential: ${slip.potentialWin.toFixed(0)}`);
+    console.log(`✅ [${slip.leagueName}] slip placed · odds ${slip.combinedOdds.toFixed(2)} · potential ${slip.potentialWin.toFixed(0)}`);
   }
 
   await updateRoiStats();

@@ -1,7 +1,7 @@
 // ============================================================
-// Accumulator page — per-league 3-leg virtual slips
-// Top hero: Balance · Net Profit · ROI · Win Rate
-// Grouped by league: active slips, then settled history
+// Accumulator — per-league 3-leg virtual slips
+// Top hero: Balance · Profit · ROI · Win Rate
+// Legs support 1X2 / Double Chance / Over-Under 2.5 / BTTS
 // ============================================================
 
 import { db, collection, query, orderBy, limit, onSnapshot } from "./firebase-config.js";
@@ -23,6 +23,7 @@ function toDate(k) {
 }
 function fmtDate(d) { return d.toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short" }); }
 function fmtTime(d) { return d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" }); }
+
 function selectionLabel(s) {
   switch (s) {
     case "1": return "Home Win";
@@ -72,8 +73,8 @@ function renderAccumulator() {
   const staked = s.totalStaked || 0;
   const returned = s.totalReturned || 0;
 
-  // ---- HERO BALANCE ----
   const profitClass = netProfit > 0 ? "profit" : netProfit < 0 ? "loss" : "flat";
+
   hero.innerHTML = `
     <div class="acc-hero-balance">
       <div class="acc-hero-balance-label">Balance</div>
@@ -94,9 +95,7 @@ function renderAccumulator() {
       </div>
       <div class="acc-hero-metric">
         <div class="acc-hero-metric-label">Win Rate</div>
-        <div class="acc-hero-metric-val">
-          ${winRate.toFixed(1)}%
-        </div>
+        <div class="acc-hero-metric-val">${winRate.toFixed(1)}%</div>
       </div>
       <div class="acc-hero-metric">
         <div class="acc-hero-metric-label">Record</div>
@@ -122,24 +121,11 @@ function renderAccumulator() {
     </div>
   `;
 
-  // ---- Compact summary row (optional — kept for skimming) ----
   summary.innerHTML = `
-    <div class="acc-stat">
-      <div class="acc-stat-label">Settled</div>
-      <div class="acc-stat-value">${total}</div>
-    </div>
-    <div class="acc-stat">
-      <div class="acc-stat-label">Wins</div>
-      <div class="acc-stat-value" style="color:#22c55e;">${wins}</div>
-    </div>
-    <div class="acc-stat">
-      <div class="acc-stat-label">Losses</div>
-      <div class="acc-stat-value" style="color:#ef4444;">${losses}</div>
-    </div>
-    <div class="acc-stat">
-      <div class="acc-stat-label">Pending</div>
-      <div class="acc-stat-value" style="color:#fbbf24;">${slipsCache.filter(x => x.status === "pending").length}</div>
-    </div>
+    <div class="acc-stat"><div class="acc-stat-label">Settled</div><div class="acc-stat-value">${total}</div></div>
+    <div class="acc-stat"><div class="acc-stat-label">Wins</div><div class="acc-stat-value" style="color:#22c55e;">${wins}</div></div>
+    <div class="acc-stat"><div class="acc-stat-label">Losses</div><div class="acc-stat-value" style="color:#ef4444;">${losses}</div></div>
+    <div class="acc-stat"><div class="acc-stat-label">Pending</div><div class="acc-stat-value" style="color:#fbbf24;">${slipsCache.filter(x => x.status === "pending").length}</div></div>
   `;
 
   const active = slipsCache.filter(x => x.status === "pending");
@@ -211,17 +197,13 @@ function renderSlip(slip, settled) {
   return `
     <div class="acc-slip-card acc-slip-${slip.status}">
       <div class="acc-slip-header">
-        <div class="acc-slip-status" style="color:${statusColor};">
-          ${statusIcon} ${statusText}
-        </div>
+        <div class="acc-slip-status" style="color:${statusColor};">${statusIcon} ${statusText}</div>
         <div class="acc-slip-odds">
           <span class="acc-slip-odds-label">Combined odds</span>
           <span class="acc-slip-odds-val">${slip.combinedOdds.toFixed(2)}</span>
         </div>
       </div>
-
       <div class="acc-slip-legs">${legsHtml}</div>
-
       <div class="acc-slip-footer">
         <div class="acc-slip-stake">
           <span class="acc-slip-footer-label">Stake</span>
