@@ -36,7 +36,8 @@ service cloud.firestore {
       allow write: if request.resource.data.keys().hasOnly([
         "totalPredictions","outcomeCorrect","scorelineCorrect",
         "outcomeAccuracy","scorelineAccuracy","avgBrierScore","avgLogLoss",
-        "byLeague","windowDays","updatedAt"
+        "byLeague","windowDays","updatedAt",
+        "dcAccuracy","ouAccuracy","bttsAccuracy"
       ]);
     }
     match /backtests/{docId} {
@@ -53,8 +54,6 @@ service cloud.firestore {
 
     // ============================================================
     // ODDS INTEGRATION (The Odds API)
-    // Written by sync-odds.js via Admin SDK.
-    // Public read so the frontend can display market comparison.
     // ============================================================
     match /closingOdds/{docId} {
       allow read: if true;
@@ -71,10 +70,55 @@ service cloud.firestore {
 
     // ============================================================
     // TEAM NAME MAPPING
-    // Written by bootstrap-team-names.js via Admin SDK.
-    // Public read so the frontend / scripts can resolve aliases.
     // ============================================================
     match /teamNameMap/{docId} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    // ============================================================
+    // LEAGUE RHO TUNING (per-league Dixon-Coles rho)
+    // Written by tune-rho.js via Admin SDK.
+    // ============================================================
+    match /leagueRho/{docId} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    // ============================================================
+    // THE SPORTS DB — cycle state + league IDs + team xG
+    // Written by sync-thesportsdb.js via Admin SDK.
+    // ============================================================
+    match /tsdbState/{docId} {
+      allow read: if true;
+      allow write: if false;
+    }
+    match /tsdbLeagueIds/{docId} {
+      allow read: if true;
+      allow write: if false;
+    }
+    match /teamXg/{docId} {
+      allow read: if true;
+      allow write: if false;
+    }
+    match /leagueXgBaseline/{docId} {
+      allow read: if true;
+      allow write: if false;
+    }
+    match /prevSeasonCache/{docId} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    // ============================================================
+    // VIRTUAL BETS (2-leg accumulator — auto-pick + settle + ROI)
+    // Written by virtual-bets.js via Admin SDK.
+    // ============================================================
+    match /virtualBets/{docId} {
+      allow read: if true;
+      allow write: if false;
+    }
+    match /virtualBetsStats/{docId} {
       allow read: if true;
       allow write: if false;
     }

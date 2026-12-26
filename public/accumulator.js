@@ -1,196 +1,190 @@
-import { subscribePredictions } from "./data-store.js";
-import { computeStats, buildTips, fmtDate, fmtTime } from "./lib.js";
+// ============================================================
+// Accumulator (Virtual Bets) — displays the auto-picked 2-leg slips
+// - Active slips: current 2-leg bets
+// - History: settled slips with W/L markers
+// - ROI stats: staked, returned, profit, win rate, streak
+// ============================================================
 
-const MARKETS = {
-  all:    { label: "All",            filter: () => true },
-  "1X2":  { label: "1X2",            filter: t => ["1", "X", "2"].includes(t.id) },
-  dc:     { label: "Double Chance",  filter: t => ["1X", "X2", "12"].includes(t.id) },
-  ou:     { label: "Over/Under",     filter: t => t.id.startsWith("O") || t.id.startsWith("U") },
-  btts:   { label: "BTTS",           filter: t => t.id.startsWith("BTTS_") }
-};
+import { db, collection, query, orderBy, limit, onSnapshot } from "./firebase-config.js";
 
-function tipDisplay(tipId) {
-  const map = {
-    "1":      { market: "1X2",           selection: "1 (Home)" },
-    "X":      { market: "1X2",           selection: "X (Draw)" },
-    "2":      { market: "1X2",           selection: "2 (Away)" },
-    "1X":     { market: "Double Chance", selection: "1X" },
-    "X2":     { market: "Double Chance", selection: "X2" },
-    "12":     { market: "Double Chance", selection: "12" },
-    "O15":    { market: "Over/Under",    selection: "Over 1.5" },
-    "O25":    { market: "Over/Under",    selection: "Over 2.5" },
-    "O35":    { market: "Over/Under",    selection: "Over 3.5" },
-    "U25":    { market: "Over/Under",    selection: "Under 2.5" },
-    "U35":    { market: "Over/Under",    selection: "Under 3.5" },
-    "U45":    { market: "Over/Under",    selection: "Under 4.5" },
-    "BTTS_Y": { market: "BTTS",          selection: "Yes" },
-    "BTTS_N": { market: "BTTS",          selection: "No" }
-  };
-  return map[tipId] || { market: "Other", selection: tipId };
-}
-
-let allPredictions = [];
-let selectedLegs = 6;
-let selectedMinProb = 0.65;
-let activeMarket = "all";
-
-subscribePredictions(predictions => {
-  allPredictions = predictions;
-  rebuild();
-});
-
-document.addEventListener("DOMContentLoaded", () => {
-  const legsSel = document.getElementById("accLegs");
-  if (legsSel) legsSel.addEventListener("change", e => {
-    selectedLegs = parseInt(e.target.value, 10);
-    rebuild();
-  });
-
-  const probSel = document.getElementById("accMinProb");
-  if (probSel) probSel.addEventListener("change", e => {
-    selectedMinProb = parseFloat(e.target.value);
-    rebuild();
-  });
-
-  const refresh = document.getElementById("accRefresh");
-  if (refresh) refresh.addEventListener("click", rebuild);
-
-  document.querySelectorAll(".acc-tab").forEach(btn => {
-    btn.addEventListener("click", () => {
-      activeMarket = btn.dataset.market;
-      document.querySelectorAll(".acc-tab").forEach(b =>
-        b.classList.toggle("active", b.dataset.market === activeMarket));
-      rebuild();
-    });
-  });
-});
-
-function getConfidence(p) {
-  if (typeof p.confidence === "number") {
-    return { score: p.confidence, level: p.confidenceLevel || "low" };
-  }
-  if (typeof p.probHome === "number") {
-    const maxP = Math.max(p.probHome, p.probDraw, p.probAway);
-    const raw = ((maxP - 1/3) / (2/3)) * 100;
-    const score = Math.max(0, Math.min(90, Math.round(raw)));
-    const level = score >= 65 ? "high" : score >= 40 ? "medium" : "low";
-    return { score, level };
-  }
-  const topP = p.topScorelineProb || 0;
-  const score = Math.min(70, Math.round(Math.min(topP / 0.25, 1) * 100));
-  const level = score >= 55 ? "high" : score >= 30 ? "medium" : "low";
-  return { score, level };
-}
-
-function buildAccumulator() {
-  const marketDef = MARKETS[activeMarket];
-  if (!marketDef) return [];
-
-  const candidates = [];
-
-  for (const p of allPredictions) {
-    try {
-      const stats = computeStats(p.xgHome, p.xgAway);
-      const tips = buildTips(stats);
-      const conf = getConfidence(p);
-      if (conf.score < 40) continue;
-
-      for (const tip of tips) {
-        if (!marketDef.filter(tip)) continue;
-        if (tip.p < selectedMinProb) continue;
-        const combinedScore = tip.p * 0.7 + (conf.score / 100) * 0.3;
-        candidates.push({ fixture: p, tip, conf: conf.score, combinedScore });
-      }
-    } catch (_) {}
-  }
-
-  candidates.sort((a, b) => b.combinedScore - a.combinedScore);
-
-  const picked = [];
-  const usedLeagues = new Set();
-  const usedFixtures = new Set();
-
-  for (const c of candidates) {
-    if (picked.length >= selectedLegs) break;
-    if (usedFixtures.has(c.fixture.id)) continue;
-    if (usedLeagues.has(c.fixture.leagueName)) continue;
-    picked.push(c);
-    usedFixtures.add(c.fixture.id);
-    usedLeagues.add(c.fixture.leagueName);
-  }
-
-  return picked;
-}
-
-function rebuild() {
-  const summary = document.getElementById("accumulatorSummary");
-  const legsEl = document.getElementById("accumulatorLegs");
-  const emptyEl = document.getElementById("accumulatorEmpty");
-  const titleEl = document.getElementById("accTitle");
-  if (!summary || !legsEl || !emptyEl) return;
-
-  const picks = buildAccumulator();
-  const marketLabel = MARKETS[activeMarket]?.label || "All";
-
-  if (titleEl) titleEl.textContent = marketLabel + " Accumulator";
-
-  if (picks.length === 0) {
-    summary.innerHTML = "";
-    legsEl.innerHTML = "";
-    emptyEl.classList.remove("hidden");
-    emptyEl.textContent = `No qualifying ${marketLabel.toLowerCase()} picks today. Lower the min probability or wait for more data.`;
-    return;
-  }
-
-  emptyEl.classList.add("hidden");
-
-  const totalProb = picks.reduce((prod, p) => prod * p.tip.p, 1);
-  const fairOdds = 1 / totalProb;
-
-  summary.innerHTML = `
-    <div class="acc-stat">
-      <div class="acc-stat-label">Selections</div>
-      <div class="acc-stat-value">${picks.length}</div>
-    </div>
-    <div class="acc-stat">
-      <div class="acc-stat-label">Combined prob</div>
-      <div class="acc-stat-value">${(totalProb * 100).toFixed(2)}%</div>
-    </div>
-    <div class="acc-stat">
-      <div class="acc-stat-label">Fair odds</div>
-      <div class="acc-stat-value">${fairOdds.toFixed(2)}</div>
-    </div>
-    <div class="acc-stat">
-      <div class="acc-stat-label">Market</div>
-      <div class="acc-stat-value" style="font-size:1rem;">${marketLabel}</div>
-    </div>
-  `;
-
-  legsEl.innerHTML = picks.map((pick, i) => renderLeg(pick, i + 1)).join("");
-}
-
-function renderLeg(pick, num) {
-  const p = pick.fixture;
-  const disp = tipDisplay(pick.tip.id);
-  return `
-    <div class="acc-leg">
-      <div class="acc-leg-num">${num}</div>
-      <div class="acc-leg-content">
-        <div class="acc-leg-header">
-          <span class="acc-leg-icon">⚽</span>
-          <span class="acc-leg-match">${escapeHtml(p.homeTeam)} - ${escapeHtml(p.awayTeam)}</span>
-        </div>
-        <div class="acc-leg-detail">
-          <span class="acc-leg-market">${disp.market} | Full Time - ${disp.selection}</span>
-          <span class="acc-leg-odds">${(1 / pick.tip.p).toFixed(2)}</span>
-        </div>
-      </div>
-    </div>
-  `;
-}
+let slipsCache = [];
+let statsCache = null;
 
 function escapeHtml(s) {
   return String(s == null ? "" : s)
     .replace(/&/g, "&amp;").replace(/</g, "&lt;")
     .replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+
+function toDate(k) {
+  if (!k) return new Date(0);
+  if (typeof k.toDate === "function") return k.toDate();
+  return new Date(k);
+}
+
+function fmtDate(d) {
+  return d.toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short" });
+}
+function fmtTime(d) {
+  return d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+}
+
+function selectionLabel(s) {
+  if (s === "1") return "Home Win";
+  if (s === "X") return "Draw";
+  if (s === "2") return "Away Win";
+  return s;
+}
+
+// ---------- Listeners ----------
+const slipsQuery = query(collection(db, "virtualBets"), orderBy("placedAt", "desc"), limit(50));
+onSnapshot(slipsQuery, snap => {
+  slipsCache = [];
+  snap.forEach(d => slipsCache.push({ id: d.id, ...d.data() }));
+  renderAccumulator();
+}, err => console.error("slips listener:", err.message));
+
+onSnapshot(db.collection("virtualBetsStats").doc("current"), docSnap => {
+  statsCache = docSnap.exists ? docSnap.data() : null;
+  renderAccumulator();
+});
+
+// ---------- Render ----------
+function renderAccumulator() {
+  const summary = document.getElementById("accSummary");
+  const slipEl = document.getElementById("accSlip");
+  const historyEl = document.getElementById("accHistory");
+  const emptyEl = document.getElementById("accEmpty");
+  if (!summary || !slipEl || !historyEl || !emptyEl) return;
+
+  // ---- Stats summary ----
+  if (statsCache) {
+    const s = statsCache;
+    summary.innerHTML = `
+      <div class="acc-stat">
+        <div class="acc-stat-label">Settled</div>
+        <div class="acc-stat-value">${s.totalSettled || 0}</div>
+      </div>
+      <div class="acc-stat">
+        <div class="acc-stat-label">Wins</div>
+        <div class="acc-stat-value" style="color:#22c55e;">${s.wins || 0}</div>
+      </div>
+      <div class="acc-stat">
+        <div class="acc-stat-label">Losses</div>
+        <div class="acc-stat-value" style="color:#ef4444;">${s.losses || 0}</div>
+      </div>
+      <div class="acc-stat">
+        <div class="acc-stat-label">Staked</div>
+        <div class="acc-stat-value">${(s.totalStaked || 0).toFixed(0)}</div>
+      </div>
+      <div class="acc-stat">
+        <div class="acc-stat-label">Net Profit</div>
+        <div class="acc-stat-value" style="color:${(s.netProfit || 0) >= 0 ? '#22c55e' : '#ef4444'};">
+          ${(s.netProfit || 0) >= 0 ? "+" : ""}${(s.netProfit || 0).toFixed(0)}
+        </div>
+      </div>
+      <div class="acc-stat">
+        <div class="acc-stat-label">ROI</div>
+        <div class="acc-stat-value" style="color:${(s.roiPercent || 0) >= 0 ? '#22c55e' : '#ef4444'};">
+          ${(s.roiPercent || 0) >= 0 ? "+" : ""}${(s.roiPercent || 0).toFixed(1)}%
+        </div>
+      </div>
+      <div class="acc-stat">
+        <div class="acc-stat-label">Win Rate</div>
+        <div class="acc-stat-value">${(s.winRate || 0).toFixed(1)}%</div>
+      </div>
+      <div class="acc-stat">
+        <div class="acc-stat-label">Streak</div>
+        <div class="acc-stat-value">${s.streakType === "W" ? "🔥" : s.streakType === "L" ? "❄️" : "—"} ${s.currentStreak || 0}</div>
+      </div>
+    `;
+  } else {
+    summary.innerHTML = "";
+  }
+
+  // ---- Active slip ----
+  const active = slipsCache.filter(s => s.status === "pending");
+  const history = slipsCache.filter(s => s.status !== "pending");
+
+  if (active.length === 0 && history.length === 0) {
+    slipEl.innerHTML = "";
+    historyEl.innerHTML = "";
+    emptyEl.classList.remove("hidden");
+    emptyEl.textContent = "No virtual bets placed yet. The system will place a 2-leg slip automatically once there are enough upcoming matches with combined odds ≥ 1.5.";
+    return;
+  }
+
+  emptyEl.classList.add("hidden");
+
+  // Active slips
+  slipEl.innerHTML = active.map(s => renderSlip(s, false)).join("");
+
+  // History
+  historyEl.innerHTML = history.slice(0, 10).map(s => renderSlip(s, true)).join("");
+}
+
+function renderSlip(slip, settled) {
+  const statusIcon = slip.status === "won" ? "✅" : slip.status === "lost" ? "❌" : "⏳";
+  const statusColor = slip.status === "won" ? "#22c55e" : slip.status === "lost" ? "#ef4444" : "#fbbf24";
+  const statusText = slip.status === "won" ? "WON" : slip.status === "lost" ? "LOST" : "ACTIVE";
+
+  const legsHtml = slip.legs.map((leg, i) => {
+    const kickoff = toDate(leg.kickoff);
+    const legStatus = leg.settled ? (leg.won ? "✅" : "❌") : "";
+    return `
+      <div class="acc-leg">
+        <div class="acc-leg-num">${i + 1}</div>
+        <div class="acc-leg-content">
+          <div class="acc-leg-header">
+            <span class="acc-leg-icon">⚽</span>
+            <span class="acc-leg-match">${escapeHtml(leg.homeTeam)} - ${escapeHtml(leg.awayTeam)}</span>
+            ${legStatus}
+          </div>
+          <div class="acc-leg-detail">
+            <span class="acc-leg-market">${escapeHtml(leg.market)} · ${selectionLabel(leg.selection)}</span>
+            <span class="acc-leg-odds">${leg.odds.toFixed(2)}</span>
+          </div>
+          <div class="acc-leg-meta">
+            ${escapeHtml(leg.leagueName || "")} · ${fmtDate(kickoff)} ${fmtTime(kickoff)}
+            ${leg.actualScore ? ` · Final ${leg.actualScore}` : ""}
+          </div>
+        </div>
+      </div>
+    `;
+  }).join("");
+
+  const profitText = settled
+    ? (slip.profit >= 0 ? `+${slip.profit.toFixed(0)}` : `${slip.profit.toFixed(0)}`)
+    : `${slip.potentialWin.toFixed(0)}`;
+
+  return `
+    <div class="acc-slip-card acc-slip-${slip.status}">
+      <div class="acc-slip-header">
+        <div class="acc-slip-status" style="color:${statusColor};">
+          ${statusIcon} ${statusText}
+        </div>
+        <div class="acc-slip-odds">
+          <span class="acc-slip-odds-label">Combined odds</span>
+          <span class="acc-slip-odds-val">${slip.combinedOdds.toFixed(2)}</span>
+        </div>
+      </div>
+
+      <div class="acc-slip-legs">${legsHtml}</div>
+
+      <div class="acc-slip-footer">
+        <div class="acc-slip-stake">
+          <span class="acc-slip-footer-label">Stake</span>
+          <span class="acc-slip-footer-val">${slip.stake}</span>
+        </div>
+        <div class="acc-slip-profit">
+          <span class="acc-slip-footer-label">${settled ? "Profit" : "Potential win"}</span>
+          <span class="acc-slip-footer-val" style="color:${settled ? (slip.profit >= 0 ? '#22c55e' : '#ef4444') : '#fbbf24'};">${profitText}</span>
+        </div>
+        <div class="acc-slip-prob">
+          <span class="acc-slip-footer-label">Prob</span>
+          <span class="acc-slip-footer-val">${(slip.combinedProb * 100).toFixed(0)}%</span>
+        </div>
+      </div>
+    </div>
+  `;
 }

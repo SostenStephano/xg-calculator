@@ -2,10 +2,12 @@ name: Sync Football Data
 
 on:
   schedule:
-    - cron: '*/15 * * * *'   # TheSportsDB — 1 league per run
-    - cron: '0 2 * * *'      # football-data.org daily
-    - cron: '0 3 * * 0'      # rho tuner weekly (Sunday 03:00 UTC)
-    - cron: '0 11 * * *'     # odds daily
+    - cron: '*/15 * * * *'   # TheSportsDB
+    - cron: '0 2 * * *'      # football-data.org
+    - cron: '30 2 * * *'     # virtual-bets after fixtures sync
+    - cron: '30 15 * * *'    # virtual-bets afternoon refresh
+    - cron: '0 3 * * 0'      # rho tuner weekly
+    - cron: '0 11 * * *'     # odds
   workflow_dispatch:
     inputs:
       mode:
@@ -18,6 +20,7 @@ on:
           - fixtures
           - odds
           - tune-rho
+          - virtual-bets
           - all
 
 jobs:
@@ -60,6 +63,15 @@ jobs:
           FOOTBALL_DATA_TOKEN: ${{ secrets.FOOTBALL_DATA_TOKEN }}
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
         run: node scripts/sync.js
+
+      - name: Run virtual bets (place + settle)
+        if: |
+          (github.event_name == 'schedule' && github.event.schedule == '30 2 * * *') ||
+          (github.event_name == 'schedule' && github.event.schedule == '30 15 * * *') ||
+          (github.event_name == 'workflow_dispatch' && (github.event.inputs.mode == 'virtual-bets' || github.event.inputs.mode == 'all'))
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: node scripts/virtual-bets.js
 
       - name: Run odds sync
         if: |

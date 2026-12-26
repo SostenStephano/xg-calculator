@@ -37,113 +37,50 @@
 
 <main class="container">
 
-  <!-- ══════════════ FIXTURES PAGE (BetPawa-style) ══════════════ -->
   <section id="page-fixtures" class="page">
     <div id="bpView"></div>
   </section>
 
-  <!-- ACCUMULATOR PAGE -->
+  <!-- ACCUMULATOR PAGE (Virtual Bets) -->
   <section id="page-accumulator" class="page hidden">
-    <h1 id="accTitle">All Accumulator</h1>
-    <p class="subtitle">Auto-built from today's safest picks. One selection per league for diversity.</p>
+    <h1>🎯 Virtual 2-Leg Slips</h1>
+    <p class="subtitle">Automatic 2-leg accas · Stake 100 units per slip · Combined odds ≥ 1.5 · Real bookmaker probabilities</p>
 
-    <div class="acc-tabs">
-      <button class="acc-tab active" data-market="all">All</button>
-      <button class="acc-tab" data-market="1X2">1X2</button>
-      <button class="acc-tab" data-market="dc">Double Chance</button>
-      <button class="acc-tab" data-market="ou">Over/Under</button>
-      <button class="acc-tab" data-market="btts">BTTS</button>
-    </div>
-
-    <div class="filter-bar">
-      <label for="accLegs">Selections:</label>
-      <select id="accLegs">
-        <option value="3">3</option>
-        <option value="4">4</option>
-        <option value="5">5</option>
-        <option value="6" selected>6</option>
-      </select>
-      <label for="accMinProb" style="margin-left:12px;">Min prob:</label>
-      <select id="accMinProb">
-        <option value="0.55">55%</option>
-        <option value="0.60">60%</option>
-        <option value="0.65" selected>65%</option>
-        <option value="0.70">70%</option>
-        <option value="0.75">75%</option>
-      </select>
-      <button id="accRefresh" style="margin-left:auto;">🔄 Rebuild</button>
-    </div>
-
-    <div id="accumulatorSummary" class="acc-summary"></div>
-    <div id="accumulatorLegs" class="acc-legs"></div>
-    <div id="accumulatorEmpty" class="empty-msg hidden">No qualifying picks today.</div>
-  </section>
-
-  <!-- CUSTOM LEAGUES PAGE -->
-  <section id="page-custom-leagues" class="page hidden">
-    <h1>Custom Leagues</h1>
-    <p class="subtitle">Upload a CSV to add a league. Its predictions will appear on the Fixtures page automatically.</p>
+    <div id="accSummary" class="acc-summary"></div>
 
     <div class="card">
-      <h2><span class="num">1</span> Upload or Update League CSV</h2>
-      <div class="notice">
-        <b>Required columns:</b> <code>home</code>, <code>away</code>, and either <code>result</code> (like "2 - 1") or <code>homeGoals</code>/<code>awayGoals</code>.
-        Leave the result empty for upcoming matches. Use the <b>same league name</b> for all seasons you upload.
-      </div>
-      <div class="grid-2">
-        <div>
-          <label class="field-label">League name</label>
-          <input type="text" id="clLeagueName" placeholder="e.g. Turkey Super Lig" style="width:100%;background:#0f172a;border:1px solid #334155;border-radius:8px;color:#e2e8f0;padding:10px 12px;">
-        </div>
-        <div>
-          <label class="field-label">Current season (e.g. 2026-27)</label>
-          <input type="text" id="clCurrentSeason" placeholder="2026-27" style="width:100%;background:#0f172a;border:1px solid #334155;border-radius:8px;color:#e2e8f0;padding:10px 12px;">
-        </div>
-      </div>
-      <div style="margin-top:12px;">
-        <label class="field-label">CSV file</label>
-        <input type="file" id="clFileInput" accept=".csv,text/csv" style="width:100%;background:#0f172a;border:1px solid #334155;border-radius:8px;color:#e2e8f0;padding:10px 12px;">
-      </div>
-      <div class="btn-row">
-        <button id="clUploadBtn">📤 Upload & Generate Predictions</button>
-        <button id="clClearBtn" class="secondary">🗑️ Clear Form</button>
-      </div>
-      <div id="clStatusBox" class="status"></div>
+      <h2>⏳ Active Slips</h2>
+      <div id="accSlip" class="acc-legs"></div>
+      <div id="accEmpty" class="empty-msg hidden">No virtual bets yet.</div>
     </div>
 
     <div class="card">
-      <h2><span class="num">2</span> Your Custom Leagues</h2>
-      <p class="matrix-hint">Tap <b>Regenerate</b> to re-fit the model after updating results in the CSV and re-uploading.</p>
-      <div id="clList" class="cl-list">
-        <div class="empty-msg">No custom leagues yet. Upload a CSV above to get started.</div>
-      </div>
+      <h2>📜 Settled History</h2>
+      <div id="accHistory" class="acc-legs"></div>
     </div>
   </section>
 
-  <!-- ══════════════ RESULTS PAGE ══════════════ -->
+  <!-- RESULTS -->
   <section id="page-results" class="page hidden">
     <h1>Results</h1>
     <p class="subtitle">Recent completed matches, grouped by league. Predicted score vs final score.</p>
-
     <div class="filter-bar">
       <label for="resultsLeague">League:</label>
       <select id="resultsLeague"><option value="">All leagues</option></select>
       <span id="resultsCount" class="badge">—</span>
     </div>
-
     <div id="resultsList" class="results-list">
       <div class="empty-msg">Loading results…</div>
     </div>
   </section>
 
-  <!-- ══════════════ ACCURACY PAGE ══════════════ -->
+  <!-- ACCURACY -->
   <section id="page-accuracy" class="page hidden">
     <h1>Prediction Accuracy</h1>
     <p class="subtitle">Rolling 30-day performance metrics across all markets.</p>
 
     <div id="accuracyCard" class="card hidden">
       <h2>🎯 Overall Performance <span class="badge" id="accuracyBadge">30-day rolling</span></h2>
-
       <div class="grid-2">
         <div>
           <div class="stat-row"><span class="label">Total graded</span><span class="value" id="accTotal">—</span></div>
@@ -186,16 +123,53 @@
     </div>
   </section>
 
-  <!-- ══════════════ CUSTOM PAGE ══════════════ -->
+  <!-- CUSTOM LEAGUES -->
+  <section id="page-custom-leagues" class="page hidden">
+    <h1>Custom Leagues</h1>
+    <p class="subtitle">Upload a CSV to add a league. Its predictions will appear on the Fixtures page automatically.</p>
+
+    <div class="card">
+      <h2><span class="num">1</span> Upload or Update League CSV</h2>
+      <div class="notice">
+        <b>Required columns:</b> <code>home</code>, <code>away</code>, and either <code>result</code> (like "2 - 1") or <code>homeGoals</code>/<code>awayGoals</code>. Leave the result empty for upcoming matches.
+      </div>
+      <div class="grid-2">
+        <div>
+          <label class="field-label">League name</label>
+          <input type="text" id="clLeagueName" placeholder="e.g. Turkey Super Lig" style="width:100%;background:#0f172a;border:1px solid #334155;border-radius:8px;color:#e2e8f0;padding:10px 12px;">
+        </div>
+        <div>
+          <label class="field-label">Current season (e.g. 2026-27)</label>
+          <input type="text" id="clCurrentSeason" placeholder="2026-27" style="width:100%;background:#0f172a;border:1px solid #334155;border-radius:8px;color:#e2e8f0;padding:10px 12px;">
+        </div>
+      </div>
+      <div style="margin-top:12px;">
+        <label class="field-label">CSV file</label>
+        <input type="file" id="clFileInput" accept=".csv,text/csv" style="width:100%;background:#0f172a;border:1px solid #334155;border-radius:8px;color:#e2e8f0;padding:10px 12px;">
+      </div>
+      <div class="btn-row">
+        <button id="clUploadBtn">📤 Upload & Generate Predictions</button>
+        <button id="clClearBtn" class="secondary">🗑️ Clear Form</button>
+      </div>
+      <div id="clStatusBox" class="status"></div>
+    </div>
+
+    <div class="card">
+      <h2><span class="num">2</span> Your Custom Leagues</h2>
+      <p class="matrix-hint">Tap <b>Regenerate</b> to re-fit the model.</p>
+      <div id="clList" class="cl-list">
+        <div class="empty-msg">No custom leagues yet.</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- CSV Analysis -->
   <section id="page-custom" class="page hidden">
     <h1>Custom Match Analysis</h1>
     <p class="subtitle">Paste your own match data to fit a model and predict any matchup.</p>
-
     <div class="card">
       <h2><span class="num">1</span> Provide Match Data (CSV)</h2>
-      <div class="notice">
-        Expected columns (auto-detected): <b>Home Team</b>, <b>Away Team</b>, <b>Result</b>.
-      </div>
+      <div class="notice">Expected columns (auto-detected): <b>Home Team</b>, <b>Away Team</b>, <b>Result</b>.</div>
       <textarea id="csvInput" placeholder="Home Team,Away Team,Result
 Bayern Munich,Bayer Leverkusen,3 - 0
 ..."></textarea>
@@ -208,7 +182,6 @@ Bayern Munich,Bayer Leverkusen,3 - 0
       </div>
       <div id="statusBox" class="status"></div>
     </div>
-
     <div id="paramsCard" class="card hidden">
       <h2><span class="num">2</span> Model Parameters <span class="badge" id="leagueBadge">—</span></h2>
       <div class="grid-2">
@@ -228,7 +201,6 @@ Bayern Munich,Bayer Leverkusen,3 - 0
         </div>
       </div>
     </div>
-
     <div id="teamsCard" class="card hidden">
       <h2><span class="num">3</span> Team Parameters</h2>
       <div style="max-height: 320px; overflow-y: auto;">
@@ -238,7 +210,6 @@ Bayern Munich,Bayer Leverkusen,3 - 0
         </table>
       </div>
     </div>
-
     <div id="predictCard" class="card hidden">
       <h2><span class="num">4</span> Predict a Match</h2>
       <div class="grid-2">
@@ -255,15 +226,7 @@ Bayern Munich,Bayer Leverkusen,3 - 0
         <button id="btnPredict">🎯 Calculate xG</button>
         <button id="btnLoadUpcoming" class="secondary">📅 Load Upcoming Sample</button>
       </div>
-      <div style="margin-top: 16px;">
-        <label class="field-label">Paste upcoming fixtures (one per line, <code>Home,Away</code>)</label>
-        <textarea id="upcomingInput" style="min-height: 90px; margin-top: 6px;"></textarea>
-        <div class="btn-row">
-          <button id="btnPredictAll">🔮 Predict All Upcoming</button>
-        </div>
-      </div>
     </div>
-
     <div id="resultsCard" class="card hidden">
       <h2><span class="num">5</span> Prediction Results</h2>
       <div class="xg-display">
@@ -279,31 +242,9 @@ Bayern Munich,Bayer Leverkusen,3 - 0
           <div class="goals-label">expected goals</div>
         </div>
       </div>
-      <div class="cols-2" style="margin-top: 20px;">
-        <div>
-          <h3 class="section-title">Outcome Probabilities</h3>
-          <div class="outcome-bar">
-            <div class="outcome home-win"><div class="pct" id="probHome">—</div><div class="lbl" id="probHomeLbl">Home Win</div></div>
-            <div class="outcome draw"><div class="pct" id="probDraw">—</div><div class="lbl">Draw</div></div>
-            <div class="outcome away-win"><div class="pct" id="probAway">—</div><div class="lbl" id="probAwayLbl">Away Win</div></div>
-          </div>
-          <h3 class="section-title" style="margin-top:20px;">🏆 Top 5 Scorelines</h3>
-          <ul id="top5Scorelines" class="top-list"></ul>
-        </div>
-        <div>
-          <h3 class="section-title">Score Probability Matrix (%)</h3>
-          <div style="overflow-x: auto;"><table id="scoreMatrix"></table></div>
-        </div>
-      </div>
-    </div>
-
-    <div id="upcomingCard" class="card hidden">
-      <h2><span class="num">🔮</span> Top 5 Most Likely Upcoming Fixtures</h2>
-      <ul id="top5Fixtures" class="top-list"></ul>
     </div>
   </section>
 
-  <!-- DIAGNOSTIC CARD (temporary) -->
   <div id="diagCard" class="card" style="border-color:#dc2626;">
     <h2 style="color:#dc2626;">🔬 Diagnostics (temporary)</h2>
     <p class="matrix-hint">Shows raw Firestore data. Remove this card after we're done debugging.</p>
